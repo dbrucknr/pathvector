@@ -58,7 +58,7 @@ mod ports;
 /// daemon binds it, so [`Site::start`] chooses the daemon's ports itself and
 /// tries others when the daemon reports that it could not bind them.
 #[allow(unused_imports)]
-pub use ports::{free_port, free_ports};
+pub use ports::{ClosedPort, free_port, free_ports};
 
 // ── The daemon under test ────────────────────────────────────────────────────
 

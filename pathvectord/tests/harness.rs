@@ -5,7 +5,7 @@ mod common;
 
 use std::{
     io::ErrorKind,
-    net::{Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 use common::*;
@@ -73,4 +73,32 @@ fn free_ports_are_distinct_and_free_on_both_families() {
             );
         }
     }
+}
+
+/// #253: a [`ClosedPort`] refuses connections, and while it is held nothing
+/// can take the port and answer them, as a released [`free_port`] could.
+///
+/// The intruders bind as a daemon's or a peer's listener does, with
+/// `SO_REUSEADDR` (tokio sets it on Unix).
+#[tokio::test]
+async fn a_closed_port_stays_closed() {
+    let closed = ClosedPort::bind();
+    let port = closed.port();
+
+    for intruder in [
+        tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await,
+        tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await,
+    ] {
+        assert_eq!(
+            intruder.as_ref().map_err(std::io::Error::kind).err(),
+            Some(ErrorKind::AddrInUse),
+            "another socket took the closed port: {intruder:?}"
+        );
+    }
+    let dialled = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+    assert_eq!(
+        dialled.as_ref().map_err(std::io::Error::kind).err(),
+        Some(ErrorKind::ConnectionRefused),
+        "{dialled:?}"
+    );
 }

@@ -110,9 +110,15 @@ async fn while_the_controller_is_absent_the_peer_is_not_dialled() {
 
 /// The peer's port is closed, so that after the release the daemon is waiting
 /// and takes the same inbound connection it refused while holding.
+///
+/// The port stays closed for the whole test. Released, it could be bound by
+/// something that answers: the daemon's dial then fails on what it reads and
+/// the session goes to Idle (RFC 4271 §8.2.2, OpenSent, Event 21), where it
+/// refuses this test's connection too (#253).
 #[tokio::test]
 async fn a_held_peer_that_dials_in_is_refused() {
-    let closed = free_port();
+    let closed_port = ClosedPort::bind();
+    let closed = closed_port.port();
     let mut site = held_site(
         LONG,
         format!(

@@ -60,6 +60,51 @@ pub fn free_ports<const N: usize>() -> [u16; N] {
     })
 }
 
+/// A port that refuses connections for as long as this is held: bound on both
+/// wildcard addresses, without `SO_REUSEADDR`, and never listened on.
+///
+/// For a peer that must not answer. A port from [`free_port`] is released at
+/// once, so another socket can bind it before the daemon dials it: another
+/// test's daemon or peer, or a daemon's own listener when its ports are chosen
+/// next. The daemon then reaches whatever answers there instead of being
+/// refused (#253).
+pub struct ClosedPort {
+    port: u16,
+    _held: (socket2::Socket, Option<socket2::Socket>),
+}
+
+impl ClosedPort {
+    pub fn bind() -> Self {
+        for _ in 0..ATTEMPTS {
+            let v4 =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            v4.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())
+                .unwrap();
+            let port = v4.local_addr().unwrap().as_socket().unwrap().port();
+            match hold_v6(port) {
+                Ok(v6) => {
+                    return Self {
+                        port,
+                        _held: (v4, Some(v6)),
+                    };
+                }
+                Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+                Err(_) => {
+                    return Self {
+                        port,
+                        _held: (v4, None),
+                    };
+                }
+            }
+        }
+        panic!("no port free on both address families in {ATTEMPTS} tries");
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
 /// Binds `[::]:port`, IPv6 only, without listening. No `SO_REUSEADDR`, so no
 /// other socket can bind the port on IPv6 while this is held.
 fn hold_v6(port: u16) -> std::io::Result<socket2::Socket> {
