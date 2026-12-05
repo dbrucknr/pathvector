@@ -1,0 +1,77 @@
+# Block-and-unblock lab with Arista cEOS as the receiving router: the frr-block
+# topology (../frr-block/topology.clab.yml) with only the router replaced.
+# Same node names, addresses, AS numbers, probes and sidecars; see
+# ../README.md.
+#
+# cEOS is not redistributable: import your own image (`docker import
+# cEOS-lab-<version>.tar.xz ceos:<version>`) and pass its tag in
+# PV_LAB_ROUTER_IMAGE. The runner records the image ID it ran. The default
+# below is only the tag that import command gives 4.32.0F; nothing provides
+# it, and the runner refuses to start without --router-image for cEOS.
+
+name: ${PV_LAB_NAME:=pv-ceos-block}
+
+topology:
+  nodes:
+    speaker:
+      kind: linux
+      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      entrypoint: sh /lab/entrypoint.sh
+      binds:
+        - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
+        - ${PV_LAB_SPEAKER_CONF:=../common/speaker/pathvectord.toml}:/lab/pathvectord.toml:ro
+      env:
+        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+
+    router:
+      kind: arista_ceos
+      image: ${PV_LAB_ROUTER_IMAGE:=ceos:4.32.0F}
+      startup-config: ${PV_LAB_ROUTER_CONF:=router/ceos.cfg}
+
+    fibmon:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:router
+      cmd: ip -ts monitor route
+      env:
+        # ip -ts prints local time; the runner reads it as UTC.
+        TZ: UTC
+
+    capture:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:router
+      entrypoint: sh /lab/capture.sh
+      binds:
+        - ../common/hosts/capture.sh:/lab/capture.sh:ro
+
+    source:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+      exec:
+        - ip addr add 192.0.2.130/25 dev eth1
+        - ip -6 addr add 2001:db8:300::2/64 dev eth1 nodad
+        - ip route add 203.0.113.0/24 via 192.0.2.129
+        - ip -6 route add 2001:db8:200::/64 via 2001:db8:300::1
+
+    sink:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+      exec:
+        - ip addr add 203.0.113.10/24 dev eth1
+        - ip addr add 203.0.113.11/24 dev eth1
+        - ip -6 addr add 2001:db8:200::10/64 dev eth1 nodad
+        - ip -6 addr add 2001:db8:200::11/64 dev eth1 nodad
+        - ip route add 192.0.2.128/25 via 203.0.113.1
+        - ip -6 route add 2001:db8:300::/64 via 2001:db8:200::1
+
+  links:
+    - endpoints: ["speaker:eth1", "router:eth1"]
+    - endpoints: ["source:eth1", "router:eth2"]
+    - endpoints: ["router:eth3", "sink:eth1"]

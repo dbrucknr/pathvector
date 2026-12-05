@@ -1,0 +1,62 @@
+
+{
+  "prefix":"203.0.113.10/32",
+  "version":1,
+  "pathCount":1,
+  "paths":[
+    {
+      "aspath":{
+        "string":"64496",
+        "segments":[
+          {
+            "type":"as-sequence",
+            "list":[
+              64496
+            ]
+          }
+        ],
+        "length":1
+      },
+      "origin":"IGP",
+      "valid":true,
+      "version":1,
+      "bestpath":{
+        "overall":true,
+        "selectionReason":"First path received"
+      },
+      "community":{
+        "string":"64496:666",
+        "list":[
+          "64496:666"
+        ]
+      },
+      "lastUpdate":{
+        "epoch":1796479935,
+        "string":"Sat Dec  5 14:12:15 2026"
+      },
+      "lastUpdateStr":"0:00:00:00",
+      "nexthops":[
+        {
+          "ip":"192.0.2.1",
+          "afi":"ipv4",
+          "metric":0,
+          "accessible":true,
+          "used":true
+        }
+      ],
+      "peer":{
+        "peerId":"198.51.100.2",
+        "routerId":"198.51.100.2",
+        "type":"external"
+      }
+    }
+  ],
+  "multiPathCount":1,
+  "flags":{
+    "bestPathExists":true,
+    "fibInstalled":false,
+    "fibWaitForInstall":false,
+    "fibSuppress":false,
+    "fibInstallFailed":false
+  }
+}

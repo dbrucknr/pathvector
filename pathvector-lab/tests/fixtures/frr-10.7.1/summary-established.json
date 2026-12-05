@@ -1,0 +1,85 @@
+{
+"ipv4Unicast":{
+  "routerId":"198.51.100.1",
+  "as":64497,
+  "vrfId":0,
+  "vrfName":"default",
+  "tableVersion":0,
+  "ribCount":0,
+  "ribMemory":0,
+  "peerCount":1,
+  "peerMemory":23528,
+  "peers":{
+    "198.51.100.2":{
+      "softwareVersion":"n/a",
+      "remoteAs":64496,
+      "localAs":64497,
+      "version":4,
+      "msgRcvd":4,
+      "msgSent":6,
+      "tableVersion":0,
+      "outq":0,
+      "inq":0,
+      "peerUptime":"00:00:03",
+      "peerUptimeMsec":3000,
+      "peerUptimeEstablishedEpoch":1796479927,
+      "pfxRcd":0,
+      "pfxSnt":0,
+      "state":"Established",
+      "peerState":"OK",
+      "connectionsEstablished":1,
+      "connectionsDropped":0,
+      "idType":"ipv4"
+    }
+  },
+  "failedPeers":0,
+  "displayedPeers":1,
+  "totalPeers":1,
+  "dynamicPeers":0,
+  "bestPath":{
+    "multiPathRelax":"false"
+  }
+}
+,
+"ipv6Unicast":{
+  "routerId":"198.51.100.1",
+  "as":64497,
+  "vrfId":0,
+  "vrfName":"default",
+  "tableVersion":0,
+  "ribCount":0,
+  "ribMemory":0,
+  "peerCount":1,
+  "peerMemory":23528,
+  "peers":{
+    "198.51.100.2":{
+      "softwareVersion":"n/a",
+      "remoteAs":64496,
+      "localAs":64497,
+      "version":4,
+      "msgRcvd":4,
+      "msgSent":6,
+      "tableVersion":0,
+      "outq":0,
+      "inq":0,
+      "peerUptime":"00:00:03",
+      "peerUptimeMsec":3000,
+      "peerUptimeEstablishedEpoch":1796479927,
+      "pfxRcd":0,
+      "pfxSnt":0,
+      "state":"Established",
+      "peerState":"OK",
+      "connectionsEstablished":1,
+      "connectionsDropped":0,
+      "idType":"ipv4"
+    }
+  },
+  "failedPeers":0,
+  "displayedPeers":1,
+  "totalPeers":1,
+  "dynamicPeers":0,
+  "bestPath":{
+    "multiPathRelax":"false"
+  }
+}
+}

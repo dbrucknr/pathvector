@@ -1,0 +1,26 @@
+# pathvectord in the lab, with Graceful Restart (RFC 4724) listing IPv4 and
+# IPv6 unicast. The same as pathvectord.toml otherwise. Used by the tutorial's
+# restart step: PV_LAB_SPEAKER_CONF=../common/speaker/pathvectord-gr.toml.
+# Lab values only: RFC 5398 AS numbers, RFC 5737 and RFC 3849 addresses.
+
+[daemon]
+local_as   = 64496
+bgp_id     = "198.51.100.2"
+local_ipv6 = "2001:db8:100::2"
+grpc_port  = 51200
+fib_install    = false
+health_port    = 9180
+health_address = "0.0.0.0"
+management = { address = "0.0.0.0", allow_insecure = true }
+# ANCHOR: graceful-restart
+# Peers keep our routes, marked stale, for up to 120 s after the session
+# drops, instead of removing them at once.
+graceful_restart_time = 120
+# ANCHOR_END: graceful-restart
+
+[[peers]]
+address        = "198.51.100.1"
+remote_as      = 64497
+import_default = "reject"
+export_default = "accept"
+connect_retry_time = 5

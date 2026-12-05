@@ -83,6 +83,7 @@ at internet scale. Testing in pathvector reflects that seriousness:
 | Fuzz targets | Arbitrary bytes into the codec — no panics ever | `just fuzz-smoke` |
 | Snapshot tests | TUI render output locked to golden `.snap` files | `cargo test` |
 | End-to-end tests | Full session + route lifecycle against real GoBGP | `just e2e` |
+| Lab (containerlab) | Block and unblock judged at a receiving router (FRR, cEOS) and by traffic, with negative controls; see [`lab/README.md`](lab/README.md) | `just lab`, `just lab-controls` |
 | Dependency inversion | CLI commands tested via `MockDaemonClient`, no network | `cargo test` |
 
 `cargo test` examples below work as shown for a single crate or a single test

@@ -2531,6 +2531,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pathvector-lab"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "pathvector-client",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "pathvector-loadtest"
 version = "0.1.0"
 dependencies = [

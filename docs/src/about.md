@@ -50,5 +50,6 @@ CI step changes, change this book in the same pull request.
 | `scripts/check-docs.py`: commands | A `just <recipe>` the `Justfile` does not define; a single-line `cargo` command in `ci.yml` the book does not quote verbatim |
 | `scripts/check-docs.py`: rendered pages | A page missing from `SUMMARY.md`; a crate `RFC.md` without its page; an API reference without a row for every `rpc` or a heading for every message and enum; a capacity page whose row count differs from `capacity.csv` |
 | `scripts/check-docs.py`: built site | A relative link or asset in `docs/book/html` that does not resolve to a file, or a `#fragment` with no matching id (mdBook renders a chapter's `README.md` as `index.html` but links to it as `README.html`, so chapter pages are named `index.md`) |
+| `scripts/check-docs.py`: includes | An `{{#include}}` whose file is missing, or whose named anchor is not an `ANCHOR:` in that file (mdBook only logs a missing include and builds the page without it) |
 | `scripts/check-docs.py`: figures | A decimal figure in the performance page's own text that no result file contains |
 | `scripts/gen-docs.py` | A source the book renders that is missing, has lost the section the performance page includes, or contains text mdBook would read as a directive; a proto statement it cannot parse |

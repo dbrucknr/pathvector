@@ -18,7 +18,7 @@ the command that starts each one.
 | [End-to-end suite](#the-end-to-end-suite) | GoBGP, BIRD, FRR, mock peers | yes | `just e2e` |
 | [Load and soak](#load-and-soak-loopback-peers) | simulated peers | no | `just loadtest`, `just soak` |
 | [Comparison harnesses](#comparison-harnesses-host-network) | BIRD, FRR, GoBGP | yes | `just headtohead`, `just capacity` |
-| [containerlab](#containerlab-planned) | — | — | planned |
+| [containerlab](#containerlab) | FRR or cEOS, traffic hosts | yes | `just lab`; by hand: [the tutorial](../tutorials/containerlab/index.md) |
 
 ## Local interop, without Docker
 
@@ -189,17 +189,28 @@ over loopback on one machine. Linux only.
 [HEADTOHEAD.md](https://github.com/dbrucknr/pathvector/blob/main/pathvector-loadtest/HEADTOHEAD.md#method)
 and the [capacity reports](../gen/results/index.md) describe the set-up.
 
-## containerlab (planned)
+## containerlab
 
-> **Stub:** no containerlab topology exists in the repository yet. This
-> section will hold one when it does.
+```text
+                      speaker: pathvectord, AS 64496
+                         │ eBGP, IPv4 + IPv6
+ source ── router: FRR or cEOS, AS 64497 ── sink (target and control addresses)
+```
 
-A containerlab topology would describe a multi-router lab (pathvectord, a
-route reflector, an edge router with a discard route, a traffic source) in one
-file, so the [blocking scenario](../start/index.md#why-blocking-by-route-works)
-can be shown end to end, including the forwarding effect. It needs:
+`lab/frr-block` and `lab/ceos-block`: pathvectord on one eBGP session to a
+receiving router that turns routes carrying a block community into discard
+routes, with hosts on either side of the router to send traffic through it.
+[Tutorial: BGP with pathvector in containerlab](../tutorials/containerlab/index.md)
+walks through it by hand. `just lab` runs the automated scenario, which
+blocks and unblocks a target and judges the result from the router's BGP
+table, its kernel FIB and the traffic; `just lab-controls` shows that each of
+those checks can fail. Not in CI yet. What a run asserts, its negative
+controls and its evidence:
+[lab/README.md](https://github.com/dbrucknr/pathvector/blob/main/lab/README.md).
 
-- a topology file and per-node configurations checked in, and a recipe to
-  start and stop it;
-- a router image that can install a discard route, for the forwarding check;
-- a decision on whether it runs in CI.
+```bash
+just lab                     # FRR, one block-and-unblock cycle
+just lab --cycles 10
+just lab --router ceos --router-image ceos:4.32.0F
+just lab-controls
+```

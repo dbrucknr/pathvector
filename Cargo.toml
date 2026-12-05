@@ -15,6 +15,7 @@ members = [
     "pathvector-stress",
     "pathvector-mrt",
     "pathvector-loadtest",
+    "pathvector-lab",
 ]
 resolver = "3"
 

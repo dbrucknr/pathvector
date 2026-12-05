@@ -1,0 +1,71 @@
+{
+    "vrfs": {
+        "default": {
+            "vrf": "default",
+            "routerId": "198.51.100.1",
+            "asn": "64497",
+            "bgpRouteEntries": {
+                "2001:db8:200::10/128": {
+                    "address": "2001:db8:200::10",
+                    "maskLength": 128,
+                    "bgpRoutePaths": [
+                        {
+                            "nextHop": "2001:db8:ffff::1",
+                            "reasonNotBestpath": "noReason",
+                            "localPreference": 100,
+                            "weight": 0,
+                            "tag": 0,
+                            "med": 0,
+                            "routeType": {
+                                "stale": false,
+                                "valid": true,
+                                "suppressed": false,
+                                "active": true,
+                                "backup": false,
+                                "ecmpHead": false,
+                                "ecmp": false,
+                                "ecmpContributor": false,
+                                "atomicAggregator": false,
+                                "queued": false,
+                                "luRoute": false,
+                                "sixPeRoute": false,
+                                "ucmp": false,
+                                "origin": "Igp"
+                            },
+                            "peerEntry": {
+                                "peerAddr": "198.51.100.2",
+                                "peerRouterId": "198.51.100.2"
+                            },
+                            "asPathEntry": {
+                                "asPathType": "External",
+                                "asPath": "64496"
+                            },
+                            "routeDetail": {
+                                "nextHopVrfName": "",
+                                "communityList": [
+                                    "64496:666"
+                                ],
+                                "extCommunityList": [],
+                                "extCommunityListRaw": [],
+                                "largeCommunityList": [],
+                                "rxSafi": "Unicast",
+                                "origin": "Igp",
+                                "recvdFromRRClient": false,
+                                "recmpEligible": false,
+                                "tunnelRibEligible": false,
+                                "igpMetric": 0
+                            },
+                            "timestamp": 1796480567
+                        }
+                    ],
+                    "totalAdvertisedPeers": 0,
+                    "bgpAdvertisedPeers": {
+                        "peerList": []
+                    },
+                    "bgpAdvertisedPeerGroups": {},
+                    "totalPaths": 1
+                }
+            }
+        }
+    }
+}

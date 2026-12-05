@@ -1,0 +1,8 @@
+# FRR daemons for the frr-block lab. zebra, mgmtd and staticd always run in
+# FRR 10 (staticd holds the discard routes); bgpd is the receiving router.
+bgpd=yes
+vtysh_enable=yes
+zebra_options="  -A 127.0.0.1 -s 90000000"
+mgmtd_options="  -A 127.0.0.1"
+bgpd_options="   -A 127.0.0.1"
+staticd_options="-A 127.0.0.1"

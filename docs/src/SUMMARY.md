@@ -31,6 +31,7 @@
 
 - [Starting the daemon](dev/daemon.md)
 - [Topologies: pathvector with other routers](topologies/index.md)
+  - [Tutorial: BGP with pathvector in containerlab](tutorials/containerlab/index.md)
 - [Testing](dev/testing.md)
 - [The management API](dev/api.md)
 - [BMP: the monitoring station](dev/bmp.md)

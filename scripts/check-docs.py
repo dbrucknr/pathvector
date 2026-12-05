@@ -21,7 +21,9 @@ because the book links to repository files on GitHub instead of copying them:
    per row of capacity.csv.
 5. Every decimal figure the performance page states in its own text appears in
    the result files it summarises, so a figure cannot be typed in by hand.
-6. If the book has been built (docs/book/html), every relative link and asset
+6. Every {{#include}} names a file that exists and, for a named anchor, a
+   file that holds that ANCHOR.
+7. If the book has been built (docs/book/html), every relative link and asset
    in the HTML resolves to a file and every #fragment to an id in it.
 
 Run scripts/gen-docs.py first, then this, from anywhere. Exits 1 on any
@@ -225,6 +227,25 @@ def figure_checks() -> list:
     return errors
 
 
+def include_errors(page: Path, target: str) -> list:
+    """An `{{#include path[:anchor or lines]}}` whose file or anchor is missing.
+
+    mdBook only logs a missing include and builds the page without it, so a
+    page that quotes a repository file (the containerlab tutorial quotes
+    lab/) would silently lose the quote when the file moves.
+    """
+    path, _, selector = target.partition(":")
+    file = (page.parent / path).resolve()
+    name = page.relative_to(ROOT)
+    if not file.is_file():
+        return [f"{name}: includes missing file {path!r}"]
+    anchor = selector.split(":")[0]
+    if anchor and not anchor.isdigit():
+        if f"ANCHOR: {anchor}" not in file.read_text(encoding="utf-8"):
+            return [f"{name}: no ANCHOR: {anchor} in {path}"]
+    return []
+
+
 def main() -> int:
     errors = []
     pages = sorted(BOOK.rglob("*.md"))
@@ -264,6 +285,8 @@ def main() -> int:
                     anchor_cache[target] = anchors(target)
                 if anchor not in anchor_cache[target]:
                     errors.append(f"{name}: no heading #{anchor} in {path}")
+        for target in INCLUDE.findall(text):
+            errors += include_errors(page, target)
         base = included_in.get(page.resolve(), page)
         for match in BOOK_LINK.finditer(text):
             path, anchor = match.group(1), match.group(2)

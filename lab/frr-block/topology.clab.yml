@@ -1,0 +1,95 @@
+# Block-and-unblock lab: pathvectord originates block routes to an FRR router
+# over one eBGP session; two traffic hosts sit on either side of the router.
+#
+#   speaker (pathvectord, AS 64496)
+#      | eth1  198.51.100.2/24   2001:db8:100::2/64
+#      |
+#      | eth1  198.51.100.1/24   2001:db8:100::1/64
+#   router (FRR, AS 64497) ── eth3 203.0.113.1/24  2001:db8:200::1/64 ── sink
+#      | eth2  192.0.2.129/25    2001:db8:300::1/64        203.0.113.10, .11
+#      |                                                   2001:db8:200::10, ::11
+#      | eth1  192.0.2.130/25    2001:db8:300::2/64
+#   source
+#
+# Two sidecars share the router's network namespace: `fibmon` records every
+# kernel route change with its timestamp, and `capture` writes packet captures
+# of the speaker link (eth1) and the destination link (eth3).
+#
+# Every value comes from the environment so that the runner
+# (`cargo run -p pathvector-lab`) can give each run a unique name and a pinned
+# image. Defaults let the file be deployed by hand; see ../README.md.
+# Addresses are documentation ranges (RFC 5737, RFC 3849) and AS numbers are
+# from RFC 5398; deployment values never belong here.
+
+name: ${PV_LAB_NAME:=pv-frr-block}
+
+topology:
+  nodes:
+    speaker:
+      kind: linux
+      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      entrypoint: sh /lab/entrypoint.sh
+      binds:
+        - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
+        - ${PV_LAB_SPEAKER_CONF:=../common/speaker/pathvectord.toml}:/lab/pathvectord.toml:ro
+      env:
+        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+
+    router:
+      kind: linux
+      image: ${PV_LAB_ROUTER_IMAGE:=quay.io/frrouting/frr@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2}
+      binds:
+        - router/daemons:/etc/frr/daemons:ro
+        - router/vtysh.conf:/etc/frr/vtysh.conf:ro
+        - ${PV_LAB_ROUTER_CONF:=router/frr.conf}:/etc/frr/frr.conf:ro
+      sysctls:
+        net.ipv4.ip_forward: 1
+        net.ipv6.conf.all.forwarding: 1
+
+    fibmon:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:router
+      cmd: ip -ts monitor route
+      env:
+        # ip -ts prints local time; the runner reads it as UTC.
+        TZ: UTC
+
+    capture:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:router
+      entrypoint: sh /lab/capture.sh
+      binds:
+        - ../common/hosts/capture.sh:/lab/capture.sh:ro
+
+    source:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+      exec:
+        - ip addr add 192.0.2.130/25 dev eth1
+        - ip -6 addr add 2001:db8:300::2/64 dev eth1 nodad
+        - ip route add 203.0.113.0/24 via 192.0.2.129
+        - ip -6 route add 2001:db8:200::/64 via 2001:db8:300::1
+
+    sink:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+      exec:
+        - ip addr add 203.0.113.10/24 dev eth1
+        - ip addr add 203.0.113.11/24 dev eth1
+        - ip -6 addr add 2001:db8:200::10/64 dev eth1 nodad
+        - ip -6 addr add 2001:db8:200::11/64 dev eth1 nodad
+        - ip route add 192.0.2.128/25 via 203.0.113.1
+        - ip -6 route add 2001:db8:300::/64 via 2001:db8:200::1
+
+  links:
+    - endpoints: ["speaker:eth1", "router:eth1"]
+    - endpoints: ["source:eth1", "router:eth2"]
+    - endpoints: ["router:eth3", "sink:eth1"]

@@ -30,6 +30,10 @@ pathvector-fuzz/coverage/
 book/
 .claude/
 
+# containerlab's per-lab directory, created beside the topology file when a
+# lab in lab/ is deployed by hand without CLAB_LABDIR_BASE.
+/lab/*/clab-*/
+
 # pathvectord's kernel-route journal, written beside its config file
 # (`<config>.fib-journal`) unless [daemon] fib_journal says otherwise — e.g.
 # by local runs against the fixtures in pathvector-e2e/fixtures/.

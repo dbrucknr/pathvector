@@ -381,6 +381,30 @@ e2e-down:
 e2e-logs:
     docker compose -f pathvector-e2e/docker-compose.yml logs -f
 
+# ── Lab (containerlab) ────────────────────────────────────────────────────────
+
+# Build a uniquely tagged pathvectord image for the lab, then deploy, run the
+# block-and-unblock scenario, collect evidence and destroy the lab. Needs
+# Linux, Docker and containerlab (root or the clab_admins group). Evidence
+# goes to $PV_LAB_OUT (default $TMPDIR/pathvector-lab). See lab/README.md.
+# Usage: just lab   |   just lab --cycles 10   |   just lab --control no-discard
+#        just lab --router ceos --router-image ceos:4.32.0F
+lab *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="pathvector-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --target pathvectord -f pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
+    cargo run -q -p pathvector-lab -- run --speaker-image "$tag" {{args}}
+
+# A passing run, then every negative control and harness fault; each must fail
+# on its named assertion. Usage: just lab-controls [--router ceos ...]
+lab-controls *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="pathvector-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --target pathvectord -f pathvector-e2e/Dockerfile.pathvectord -t "$tag" .
+    cargo run -q -p pathvector-lab -- controls --speaker-image "$tag" {{args}}
+
 # ── Stress ────────────────────────────────────────────────────────────────────
 
 # Run the full-table stress harness (Stage 1 — no Docker required).

@@ -1,0 +1,1 @@
+[{"type":"blackhole","dst":"2001:db8:200::10","dev":"lo","protocol":"bgp","metric":20,"flags":[],"pref":"medium"}]

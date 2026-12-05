@@ -1,0 +1,28 @@
+# pathvectord in the frr-block lab. Lab values only: RFC 5398 AS numbers,
+# RFC 5737 and RFC 3849 addresses.
+
+[daemon]
+local_as   = 64496
+bgp_id     = "198.51.100.2"
+# The next hop sent with IPv6 routes; without it no IPv6 route reaches an
+# eBGP peer.
+local_ipv6 = "2001:db8:100::2"
+grpc_port  = 51200
+# An origination-only speaker: it installs nothing in its own kernel.
+fib_install    = false
+health_port    = 9180
+health_address = "0.0.0.0"
+# The runner reaches the API over the containerlab management network, which
+# only the host can reach. Plaintext and unauthenticated: lab only.
+management = { address = "0.0.0.0", allow_insecure = true }
+
+[[peers]]
+address        = "198.51.100.1"
+remote_as      = 64497
+# Learn nothing; send every originated route (RFC 8212 makes an eBGP export
+# reject by default).
+import_default = "reject"
+export_default = "accept"
+# Shortened so that a run does not wait 120 s when the router starts after
+# the speaker. Hold time and keepalive stay at the daemon defaults.
+connect_retry_time = 5
