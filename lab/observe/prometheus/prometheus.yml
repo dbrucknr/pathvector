@@ -1,0 +1,41 @@
+# Prometheus for the observe lab. Pull at 1 s for the daemon's aggregates,
+# the process/socket sidecar and the probe exporter; the router's telemetry
+# arrives by remote write from gnmic (push, each sample with the router's own
+# timestamp), so it has no scrape job here.
+global:
+  scrape_interval: 1s
+  scrape_timeout: 900ms
+  evaluation_interval: 1s
+  external_labels:
+    lab: pv-observe
+
+# An on-change update keeps the router's timestamp, which for a state that has
+# not changed in a while (the initial sync of a session up for hours) is
+# older than the head block would otherwise accept.
+storage:
+  tsdb:
+    out_of_order_time_window: 1d
+
+scrape_configs:
+  - job_name: pathvectord
+    static_configs:
+      - targets: ["clab-pv-observe-speaker:9179"]
+        labels: {node: speaker}
+
+  - job_name: procmon
+    static_configs:
+      - targets: ["clab-pv-observe-speaker:9101"]
+        labels: {node: speaker}
+      - targets: ["clab-pv-observe-router:50001"]
+        labels: {node: router}
+
+  # pathvector-lab probe-exporter, on the host: the management network's
+  # gateway (containerlab's default 172.20.20.0/24).
+  - job_name: probe
+    static_configs:
+      - targets: ["172.20.20.1:9102"]
+        labels: {node: host}
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

@@ -1,0 +1,26 @@
+# pathvectord in the observe lab: lab/common/speaker/pathvectord.toml plus a
+# Prometheus scrape endpoint and gRPC reflection. Lab values only: RFC 5398 AS
+# numbers, RFC 5737 and RFC 3849 addresses.
+
+[daemon]
+local_as   = 64496
+bgp_id     = "198.51.100.2"
+local_ipv6 = "2001:db8:100::2"
+grpc_port  = 51200
+fib_install    = false
+health_port    = 9180
+health_address = "0.0.0.0"
+# Prometheus scrapes this from the containerlab management network, which only
+# the host can reach. No authentication or TLS: lab only.
+metrics_port    = 9179
+metrics_address = "0.0.0.0"
+# Plaintext and unauthenticated on the management network: lab only.
+# Reflection lets grpcurl load routes in bulk (load.sh) without a .proto file.
+management = { address = "0.0.0.0", allow_insecure = true, reflection = true }
+
+[[peers]]
+address        = "198.51.100.1"
+remote_as      = 64497
+import_default = "reject"
+export_default = "accept"
+connect_retry_time = 5

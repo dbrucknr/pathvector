@@ -9,6 +9,9 @@ Nothing here proves anything about hardware forwarding, scale, or a
 deployment's router. A container lab makes later results reproducible and
 shows that the harness can fail.
 
+To watch a run live (daemon, host and router on one Grafana timeline, with
+the router's telemetry pushed over gNMI), use [`observe/`](observe/README.md).
+
 ## Topologies: `frr-block` and `ceos-block`
 
 The two are the same lab with a different receiving router: FRR 10.7.1

@@ -1,0 +1,111 @@
+# gnmic for the observe lab: the router's telemetry, pushed.
+#
+# ON_CHANGE wherever cEOS supports it, so a BGP state or prefix-count change
+# is sent when it happens, stamped by the router; SAMPLE (1 s) only for
+# process CPU and memory, which change all the time. Updates go to Prometheus
+# by remote write (not scraped: an on-change update keeps the router's
+# timestamp, and a change shorter than a scrape interval is still two
+# samples). The on-change ones also go to stdout as events, so
+# `docker logs clab-pv-observe-gnmic` shows exactly what the router sent, and
+# when.
+
+# containerlab's cEOS defaults (see ../router/ceos.cfg). Lab only.
+username: admin
+password: admin
+insecure: true
+encoding: json
+
+targets:
+  clab-pv-observe-router:6030: {}
+
+subscriptions:
+  # FSM state of every BGP neighbor, and how often it has reached Established.
+  bgp_neighbor:
+    paths:
+      - /network-instances/network-instance[name=default]/protocols/protocol[identifier=BGP][name=BGP]/bgp/neighbors/neighbor/state/session-state
+      - /network-instances/network-instance[name=default]/protocols/protocol[identifier=BGP][name=BGP]/bgp/neighbors/neighbor/state/established-transitions
+    mode: stream
+    stream-mode: on-change
+    outputs: [prom, log]
+  # Prefixes received (post-policy), received pre-policy, installed and sent,
+  # per neighbor and unicast family.
+  bgp_prefixes:
+    paths:
+      - /network-instances/network-instance[name=default]/protocols/protocol[identifier=BGP][name=BGP]/bgp/neighbors/neighbor/afi-safis/afi-safi[afi-safi-name=IPV4_UNICAST]/state/prefixes
+      - /network-instances/network-instance[name=default]/protocols/protocol[identifier=BGP][name=BGP]/bgp/neighbors/neighbor/afi-safis/afi-safi[afi-safi-name=IPV6_UNICAST]/state/prefixes
+    mode: stream
+    stream-mode: on-change
+    outputs: [prom, log]
+  # CPU and memory of every EOS process; the agents that carry a route from
+  # the session to the kernel are Bgp-main, IpRib, FibServices and KernelFib.
+  # Only these leaves: a process's args can name host paths. cEOS-lab shares
+  # the host's kernel, so /system/cpus and /system/memory describe the host,
+  # not the router. EOS refreshes these counters every 30 s and stamps each
+  # sample with the refresh time, so the 1 s samples repeat a value for 30 s.
+  eos_process:
+    paths:
+      - /system/processes/process/state/name
+      - /system/processes/process/state/cpu-usage-user
+      - /system/processes/process/state/cpu-usage-system
+      - /system/processes/process/state/cpu-utilization
+      - /system/processes/process/state/memory-usage
+    mode: stream
+    stream-mode: sample
+    sample-interval: 1s
+    outputs: [prom-sampled]
+
+processors:
+  # Keep the leaf name only: gnmic_bgp_prefixes_received, not the whole path.
+  leaf-names:
+    event-strings:
+      value-names: [".*"]
+      transforms:
+        - path-base:
+            apply-on: name
+  # session-state as the RFC 4271 FSM state number, so it can be graphed:
+  # 1 Idle, 2 Connect, 3 Active, 4 OpenSent, 5 OpenConfirm, 6 Established.
+  fsm-number:
+    event-strings:
+      value-names: ["^session-state$"]
+      transforms:
+        - replace: {apply-on: value, old: "^IDLE$", new: "1"}
+        - replace: {apply-on: value, old: "^CONNECT$", new: "2"}
+        - replace: {apply-on: value, old: "^ACTIVE$", new: "3"}
+        - replace: {apply-on: value, old: "^OPENSENT$", new: "4"}
+        - replace: {apply-on: value, old: "^OPENCONFIRM$", new: "5"}
+        - replace: {apply-on: value, old: "^ESTABLISHED$", new: "6"}
+  # A sample's router timestamp is the last 30 s refresh (and a process
+  # name's is the process's start), which Prometheus would file in the past
+  # or drop as a duplicate: stamp samples with the time gnmic received them.
+  receive-time:
+    event-override-ts:
+      precision: ns  # the outputs read event timestamps as nanoseconds
+
+outputs:
+  prom:
+    type: prometheus_write
+    url: http://clab-pv-observe-prometheus:9090/api/v1/write
+    interval: 1s
+    buffer-size: 10000
+    max-time-series-per-write: 1000
+    metric-prefix: gnmic
+    append-subscription-name: true
+    event-processors: [leaf-names, fsm-number]
+  prom-sampled:
+    type: prometheus_write
+    url: http://clab-pv-observe-prometheus:9090/api/v1/write
+    interval: 1s
+    buffer-size: 10000
+    max-time-series-per-write: 1000
+    metric-prefix: gnmic
+    append-subscription-name: true
+    # A process's name is a string leaf of its own: it becomes a series
+    # gnmic_eos_process_name{process_pid="…", name="Bgp-main"} = 1, which the
+    # dashboard joins with the counters on process_pid.
+    strings-as-labels: true
+    event-processors: [leaf-names, receive-time]
+  log:
+    type: file
+    file-type: stdout
+    format: event
+    event-processors: [leaf-names, fsm-number]

@@ -45,6 +45,68 @@ enum Command {
         #[command(flatten)]
         common: Common,
     },
+    /// The observe lab's live probe judgement: tails the sender's and the
+    /// sink's logs and serves block and unblock latency as Prometheus
+    /// metrics (`lab/observe/README.md`).
+    ProbeExporter {
+        /// Directory holding sent.log and recv.log (and marks.log, written).
+        #[arg(long)]
+        dir: PathBuf,
+        /// Address to serve /metrics, /cycles, /mark and /healthz on;
+        /// repeatable. Port 0 takes any free port: once all are bound, one
+        /// JSON line on stdout, `{"listening": [addresses bound], "pid"}`,
+        /// says which.
+        #[arg(long, required = true)]
+        listen: Vec<std::net::SocketAddr>,
+        /// TARGET=CONTROL destinations; repeatable.
+        #[arg(long, required = true)]
+        pair: Vec<String>,
+        /// Seconds after its send a probe's fate is final.
+        #[arg(long, default_value_t = 5.0)]
+        settle: f64,
+        /// Milliseconds between reads of the logs (tests lengthen it to act
+        /// between two reads).
+        #[arg(long, default_value_t = 20, hide = true)]
+        poll_ms: u64,
+    },
+    /// Judges a directory written by the observe lab (sent.log, recv.log,
+    /// marks.log) offline, by the exporter's rules, and prints it as JSON.
+    /// Only marks of the run sent.log holds are judged; a snapshot of logs
+    /// still being written is judged as far as it is final.
+    ProbeJudge {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Seconds after its send a probe's fate is final: the exporter's
+        /// --settle.
+        #[arg(long, default_value_t = 5.0)]
+        settle: f64,
+    },
+}
+
+fn pairs(specs: &[String]) -> Result<Vec<(String, String)>, String> {
+    specs
+        .iter()
+        .map(|s| {
+            s.split_once('=')
+                .map(|(t, c)| (t.to_string(), c.to_string()))
+                .ok_or_else(|| format!("--pair {s}: want TARGET=CONTROL"))
+        })
+        .collect()
+}
+
+fn probe_judge(dir: &Path, settle: f64) -> Result<String, String> {
+    let read = |f: &str| {
+        std::fs::read_to_string(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()))
+    };
+    let sent = read("sent.log")?;
+    let first = sent
+        .lines()
+        .next()
+        .ok_or_else(|| format!("{}: empty: no run", dir.join("sent.log").display()))?;
+    let run = pathvector_lab::exporter::run_id(first);
+    let marks = pathvector_lab::exporter::load_marks(&dir.join("marks.log"), &run)?;
+    let report = pathvector_lab::live::offline(&sent, &read("recv.log")?, &marks, settle);
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -213,7 +275,8 @@ async fn one_run(
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+        .map_err(|e| format!("clock before the epoch: {e}"))?
+        .as_secs();
     let name = format!("pvl-{stamp}-{}{tag}", std::process::id());
     let out = common
         .out
@@ -313,7 +376,7 @@ async fn one_run(
         if report.passed { "PASS" } else { "FAIL" }
     );
     for f in &report.failures {
-        println!("  {}", serde_json::to_string(f).unwrap_or_default());
+        println!("  {}", serde_json::to_string(f).map_err(|e| e.to_string())?);
     }
     Ok((report.passed, report.failures.clone(), run.dir.root.clone()))
 }
@@ -349,6 +412,37 @@ async fn main() -> ExitCode {
             }
         },
         Command::Controls { common } => controls(&common).await,
+        Command::ProbeExporter {
+            dir,
+            listen,
+            pair,
+            settle,
+            poll_ms,
+        } => {
+            let r = pairs(&pair).and_then(|pairs| {
+                pathvector_lab::exporter::run(&pathvector_lab::exporter::Options {
+                    dir,
+                    listen,
+                    pairs,
+                    settle,
+                    poll: std::time::Duration::from_millis(poll_ms),
+                })
+            });
+            if let Err(e) = r {
+                eprintln!("pathvector-lab: {e}");
+            }
+            ExitCode::FAILURE
+        }
+        Command::ProbeJudge { dir, settle } => match probe_judge(&dir, settle) {
+            Ok(s) => {
+                println!("{s}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("pathvector-lab: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

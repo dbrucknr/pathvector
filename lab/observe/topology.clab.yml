@@ -1,0 +1,131 @@
+# The observe lab: the ceos-block lab (speaker, cEOS router, source, sink)
+# with an observability stack beside it, so that a scenario can be watched on
+# one timeline while it runs and kept afterwards. See README.md.
+#
+#   pathvectord /metrics     --pull 1 s-->  prometheus  <--remote write--  gnmic  <--gNMI push--  router
+#   procmon (speaker netns)  --pull 1 s-->      |
+#   probe exporter (host)    --pull 1 s-->      +--> grafana (127.0.0.1:3000)
+#
+# The probe exporter (pathvector-lab probe-exporter) runs on the host. It
+# reads the source's and the sink's logs from run/ (a bind mount of both),
+# so the sender's timeline reaches it out of band, not through the probed
+# path. Create run/ before deploying (README.md).
+#
+# The lab name is fixed: prometheus.yml and gnmic.yml address the other nodes
+# by their container names (clab-pv-observe-<node>).
+name: pv-observe
+
+topology:
+  nodes:
+    speaker:
+      kind: linux
+      image: ${PV_LAB_SPEAKER_IMAGE:=pathvector-e2e:latest}
+      entrypoint: sh /lab/entrypoint.sh
+      binds:
+        - ../common/speaker/entrypoint.sh:/lab/entrypoint.sh:ro
+        - ${PV_LAB_SPEAKER_CONF:=speaker/pathvectord.toml}:/lab/pathvectord.toml:ro
+      env:
+        RUST_LOG: ${PV_LAB_RUST_LOG:=pathvectord=info,pathvector_session=info}
+
+    # pathvectord's process, threads and BGP socket, and the host's CPU and
+    # load, as Prometheus text on :9101 of the speaker's address. It shares the
+    # speaker's network namespace (for `ss`) and reads the host's /proc (for
+    # the pathvectord process, which it finds by name and network namespace).
+    procmon:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:speaker
+      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm pathvectord
+      binds:
+        - hosts/procmon.py:/lab/procmon.py:ro
+        - /proc:/host/proc:ro
+
+    router:
+      kind: arista_ceos
+      image: ${PV_LAB_ROUTER_IMAGE:=ceos:4.32.0F}
+      startup-config: ${PV_LAB_ROUTER_CONF:=router/ceos.cfg}
+
+    # The same, in the router's network namespace, for the EOS agents that
+    # carry a route from the BGP session to the kernel: their CPU at 1 s,
+    # where EOS's own process telemetry refreshes every 30 s (README.md).
+    # Port 50001: EOS's default control-plane ACL drops other ports in its
+    # namespace, and permits TCP 50000-50100.
+    routermon:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:router
+      cmd: >-
+        python3 /lab/procmon.py --port 50001 --bgp-port 179
+        --comm Bgp-main --comm IpRib --comm FibServices --comm KernelFib --comm Sysdb
+      binds:
+        - hosts/procmon.py:/lab/procmon.py:ro
+        - /proc:/host/proc:ro
+
+    source:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      entrypoint: sh /lab/source.sh
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+        - hosts/source.sh:/lab/source.sh:ro
+        - run:/log
+      env:
+        PV_OBS_PROBE_RATE: ${PV_OBS_PROBE_RATE:=500}
+
+    # The probe sink: its log goes to run/recv.log.
+    sink:
+      kind: linux
+      image: ${PV_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      entrypoint: sh /lab/sink.sh
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+        - hosts/sink.sh:/lab/sink.sh:ro
+        - run:/log
+
+    gnmic:
+      kind: linux
+      image: ${PV_OBS_GNMIC_IMAGE:=ghcr.io/openconfig/gnmic@sha256:3e135878f555772653a278742d2c7460b47c20e2907e07f611ecf4cc5a2261cf}
+      cmd: --config /lab/gnmic.yml subscribe
+      binds:
+        - gnmic/gnmic.yml:/lab/gnmic.yml:ro
+
+    prometheus:
+      kind: linux
+      image: ${PV_OBS_PROMETHEUS_IMAGE:=prom/prometheus@sha256:d936808bdea528155c0154a922cd42fd75716b8bb7ba302641350f9f3eaeba09}
+      # The image's own defaults, plus: the remote-write receiver (gnmic
+      # pushes into it) and the admin API (TSDB snapshots, export.sh).
+      cmd: >-
+        --config.file=/lab/prometheus.yml
+        --storage.tsdb.path=/prometheus
+        --storage.tsdb.retention.time=7d
+        --web.enable-remote-write-receiver
+        --web.enable-admin-api
+      binds:
+        - prometheus/prometheus.yml:/lab/prometheus.yml:ro
+      ports:
+        - 127.0.0.1:${PV_OBS_PROMETHEUS_PORT:=9090}:9090
+
+    grafana:
+      kind: linux
+      image: ${PV_OBS_GRAFANA_IMAGE:=grafana/grafana@sha256:70d9599b186ce287be0d2c5ba9a78acb2e86c1a68c9c41449454d0fc3eeb84e8}
+      binds:
+        - grafana/provisioning:/etc/grafana/provisioning:ro
+        - grafana/dashboards:/var/lib/grafana/dashboards:ro
+      env:
+        # Anonymous read-only viewing; the admin login keeps the image's
+        # default (admin/admin), lab only. Published on loopback only.
+        GF_AUTH_ANONYMOUS_ENABLED: "true"
+        GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+        GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pathvector-lab.json
+        GF_DASHBOARDS_MIN_REFRESH_INTERVAL: 1s
+        GF_ANALYTICS_REPORTING_ENABLED: "false"
+        GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+        GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+        GF_NEWS_NEWS_FEED_ENABLED: "false"
+      ports:
+        - 127.0.0.1:${PV_OBS_GRAFANA_PORT:=3000}:3000
+
+  links:
+    - endpoints: ["speaker:eth1", "router:eth1"]
+    - endpoints: ["source:eth1", "router:eth2"]
+    - endpoints: ["router:eth3", "sink:eth1"]

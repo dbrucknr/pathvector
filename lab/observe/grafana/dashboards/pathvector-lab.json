@@ -1,0 +1,1534 @@
+{
+  "uid": "pv-observe",
+  "title": "pathvector lab: daemon, host and router",
+  "description": "lab/observe: pathvectord (pull, 1 s), probe latencies, host, and the router (gNMI push).",
+  "tags": [
+    "pathvector",
+    "lab"
+  ],
+  "timezone": "utc",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "1s",
+      "5s",
+      "10s",
+      "30s",
+      "1m"
+    ]
+  },
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "type": "row",
+      "title": "Blocks on the wire (probe, sink side)",
+      "id": 1,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Block and unblock latency (probe), p50 and p99 over 30 s",
+      "description": "From the probe logs (pathvector-lab probe-exporter), judged as a run's report judges them (probe.rs block_window and unblock_window), once each window is final. Block: send time of the first lost target probe minus the block RPC time (an upper bound on when the block took effect). Unblock: receive time of the first target probe delivered after the withdraw RPC, in send order, minus its time. Both include the pathvector client's start-up (burst.py prints it as rpc_p50). Dots: each cycle's latest value.",
+      "id": 2,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, dst) (rate(pv_lab_probe_block_seconds_bucket[30s])))",
+          "legendFormat": "block p50 {{dst}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, dst) (rate(pv_lab_probe_block_seconds_bucket[30s])))",
+          "legendFormat": "block p99 {{dst}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, dst) (rate(pv_lab_probe_unblock_seconds_bucket[30s])))",
+          "legendFormat": "unblock p50 {{dst}}",
+          "refId": "C",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, dst) (rate(pv_lab_probe_unblock_seconds_bucket[30s])))",
+          "legendFormat": "unblock p99 {{dst}}",
+          "refId": "D",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pv_lab_probe_last_seconds",
+          "legendFormat": "latest {{op}} {{dst}}",
+          "refId": "E",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "latest.*"
+            },
+            "properties": [
+              {
+                "id": "custom.drawStyle",
+                "value": "points"
+              },
+              {
+                "id": "custom.pointSize",
+                "value": 4
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Cycles and failures in the time range",
+      "description": "Blocks marked by burst.py; marks judged with no latency (unresolved); control probes lost (must be 0: the control is never blocked). 'After block (since start)': target probes of a block window delivered after its first lost one, as probe.rs block_window counts them, over every window judged since the exporter started (must be 0). 'Late receipts' and 'late marks' (must be 0): inputs too late for a final result, so live results may differ from a report of the same logs. 'Pending': marks whose windows are not final yet. 'Log lag': how far behind the sink's log is; results wait while it grows.",
+      "id": 3,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_marks_total{op=\"block\"}[$__range]))",
+          "legendFormat": "blocks",
+          "refId": "A",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_unresolved_total[$__range]))",
+          "legendFormat": "unresolved",
+          "refId": "B",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_control_lost_total[$__range]))",
+          "legendFormat": "control lost",
+          "refId": "C",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(pv_lab_probe_delivered_after_block)",
+          "legendFormat": "after block (since start)",
+          "refId": "D",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_late_receipts_total[$__range]))",
+          "legendFormat": "late receipts",
+          "refId": "E",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_late_marks_total[$__range]))",
+          "legendFormat": "late marks",
+          "refId": "F",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(pv_lab_probe_pending)",
+          "legendFormat": "pending",
+          "refId": "G",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "max(pv_lab_probe_log_lag_seconds{log=\"recv\"})",
+          "legendFormat": "log lag (s)",
+          "refId": "H",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "1 - min(pv_lab_probe_ready)",
+          "legendFormat": "exporter not ready",
+          "refId": "I",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_marks_read_failures_total[$__range]))",
+          "legendFormat": "marks.log read failures",
+          "refId": "J",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_log_read_failures_total[$__range]))",
+          "legendFormat": "log read failures",
+          "refId": "K",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_mark_persist_failures_total[$__range]))",
+          "legendFormat": "marks not kept",
+          "refId": "L",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_log_errors_total[$__range]))",
+          "legendFormat": "bad log lines",
+          "refId": "M",
+          "range": false,
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(increase(pv_lab_probe_http_errors_total[$__range]))",
+          "legendFormat": "HTTP errors",
+          "refId": "N",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {}
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "value_and_name",
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "type": "row",
+      "title": "pathvectord (scraped at 1 s)",
+      "id": 4,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 9
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Outbound pending prefixes and oldest pending",
+      "description": "pathvectord_bgp_outbound_pending_prefixes: prefixes owed to an Established session, not yet handed to its UPDATE queue. Right axis: how long the oldest of them has waited.",
+      "id": 5,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pathvectord_bgp_outbound_pending_prefixes",
+          "legendFormat": "pending {{peer}} {{afi}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pathvectord_bgp_outbound_oldest_pending_seconds",
+          "legendFormat": "oldest {{peer}} {{afi}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "oldest.*"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "UPDATEs per second",
+      "description": "rate over 5 s of pathvectord_bgp_updates_sent_total (End-of-RIB excluded) and updates_received_total, per peer.",
+      "id": 6,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum by (peer) (rate(pathvectord_bgp_updates_sent_total[5s]))",
+          "legendFormat": "sent {{peer}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum by (peer) (rate(pathvectord_bgp_updates_received_total[5s]))",
+          "legendFormat": "received {{peer}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "State lock wait, p99 over 10 s, by call site",
+      "description": "pathvectord_state_lock_wait_seconds: time queued for the DaemonState lock.",
+      "id": 7,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 18
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(pathvectord_state_lock_wait_seconds_bucket[10s]))) > 0",
+          "legendFormat": "{{kind}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "State lock hold, p99 over 10 s, by call site",
+      "description": "pathvectord_state_lock_hold_seconds: time the guard was held.",
+      "id": 8,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 18
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(pathvectord_state_lock_hold_seconds_bucket[10s]))) > 0",
+          "legendFormat": "{{kind}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "pathvectord CPU (cores) and RSS",
+      "description": "From /proc of the host (procmon sidecar): user and system CPU over 5 s; resident set size on the right axis.",
+      "id": 9,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 26
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum by (mode) (rate(pv_lab_process_cpu_seconds_total{comm=\"pathvectord\"}[5s]))",
+          "legendFormat": "cpu {{mode}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pv_lab_process_resident_bytes{comm=\"pathvectord\"}",
+          "legendFormat": "RSS",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "RSS"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "pathvectord CPU by thread name (cores)",
+      "description": "Per-thread CPU over 5 s, summed by thread name (the tokio workers share one).",
+      "id": 10,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 26
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum by (thread) (rate(pv_lab_thread_cpu_seconds_total{comm=\"pathvectord\"}[5s])) > 0",
+          "legendFormat": "{{thread}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 20,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Routes: originated, advertised",
+      "description": "pathvectord_bgp_originated_routes (Loc-RIB, per family) and adj_rib_out_prefixes (per peer).",
+      "id": 11,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 26
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pathvectord_bgp_originated_routes",
+          "legendFormat": "originated {{afi}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pathvectord_bgp_adj_rib_out_prefixes",
+          "legendFormat": "Adj-RIB-Out {{peer}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "BGP socket queues (both ends)",
+      "description": "`ss -tmi` on the BGP socket in the speaker's and the router's namespaces: Send-Q (unacked plus unsent bytes), notsent, Recv-Q (received, not yet read by the process).",
+      "id": 12,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 34
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pv_lab_tcp_send_queue_bytes",
+          "legendFormat": "send-q {{node}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pv_lab_tcp_notsent_bytes",
+          "legendFormat": "notsent {{node}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pv_lab_tcp_recv_queue_bytes",
+          "legendFormat": "recv-q {{node}}",
+          "refId": "C",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "state-timeline",
+      "title": "Session up: pathvectord's view and the router's (gNMI on-change)",
+      "description": "pathvectord_bgp_session_up, and the router's OpenConfig session-state == ESTABLISHED, pushed on change (last value carried forward).",
+      "id": 13,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 34
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pathvectord_bgp_session_up",
+          "legendFormat": "pathvectord {{peer}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "last_over_time(gnmic_bgp_neighbor_session_state[12h]) == bool 6",
+          "legendFormat": "router {{neighbor_neighbor_address}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "down",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "up",
+                  "color": "green"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "showValue": "auto",
+        "mergeValues": true,
+        "rowHeight": 0.8,
+        "legend": {
+          "showLegend": false
+        }
+      }
+    },
+    {
+      "type": "row",
+      "title": "Router (gNMI push from cEOS)",
+      "id": 14,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Router: prefixes from the speaker (on-change)",
+      "description": "OpenConfig afi-safi state/prefixes for the neighbor: received (post-policy), received pre-policy, installed. Pushed on change; the last value is carried forward.",
+      "id": 15,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 43
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "last_over_time(gnmic_bgp_prefixes_received[12h])",
+          "legendFormat": "received {{afi_safi_afi_safi_name}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "last_over_time(gnmic_bgp_prefixes_received_pre_policy[12h])",
+          "legendFormat": "pre-policy {{afi_safi_afi_safi_name}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "last_over_time(gnmic_bgp_prefixes_installed[12h])",
+          "legendFormat": "installed {{afi_safi_afi_safi_name}}",
+          "refId": "C",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Router: BGP FSM state (on-change)",
+      "description": "OpenConfig session-state as the RFC 4271 FSM number: 1 Idle, 2 Connect, 3 Active, 4 OpenSent, 5 OpenConfirm, 6 Established; and established-transitions.",
+      "id": 16,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 43
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "last_over_time(gnmic_bgp_neighbor_session_state[12h])",
+          "legendFormat": "state {{neighbor_neighbor_address}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "last_over_time(gnmic_bgp_neighbor_established_transitions[12h])",
+          "legendFormat": "transitions {{neighbor_neighbor_address}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "transitions.*"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Router agents: CPU (cores, gNMI sample; EOS refreshes every 30 s)",
+      "description": "OpenConfig /system/processes cpu-usage-user + cpu-usage-system of the EOS agents on the route's path, rate over 1 m. EOS reports these in clock ticks (1/100 s), not the nanoseconds OpenConfig specifies, hence / 100. cEOS-lab shares the host kernel, so /system/cpus would describe the host.",
+      "id": 17,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 43
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum by (name) ((rate(gnmic_eos_process_cpu_usage_user[1m]) + rate(gnmic_eos_process_cpu_usage_system[1m])) / 100 * on (process_pid) group_left (name) gnmic_eos_process_name{name=~\"Bgp-main|IpRib|FibServices|KernelFib|Sysdb\"})",
+          "legendFormat": "{{name}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Router agents: memory (gNMI sample)",
+      "description": "OpenConfig /system/processes memory-usage of the EOS agents.",
+      "id": 18,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 51
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "gnmic_eos_process_memory_usage * on (process_pid) group_left (name) gnmic_eos_process_name{name=~\"Bgp-main|IpRib|FibServices|KernelFib|Sysdb\"}",
+          "legendFormat": "{{name}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Router agents: CPU at 1 s (cores, from /proc)",
+      "description": "The same agents read from the host's /proc by the routermon sidecar, for a 1 s view the 30 s EOS refresh cannot give.",
+      "id": 19,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 51
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum by (comm) (rate(pv_lab_process_cpu_seconds_total{node=\"router\"}[5s]))",
+          "legendFormat": "{{comm}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 20,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Host: CPU busy (cores) and load",
+      "description": "The host every container shares: CPU not idle or iowait, over 5 s; 1-minute load average on the right axis. A busy host distorts every latency above.",
+      "id": 20,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 51
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(rate(pv_lab_host_cpu_seconds_total{node=\"speaker\",mode!~\"idle|iowait\"}[5s]))",
+          "legendFormat": "busy cores",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "pv_lab_host_load{node=\"speaker\",window=\"1m\"}",
+          "legendFormat": "load 1m",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "load.*"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "row",
+      "title": "Collection health",
+      "id": 21,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 59
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Scrape targets up, and scrape duration",
+      "description": "Prometheus's own up and scrape_duration_seconds per job and node.",
+      "id": 22,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 60
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "up",
+          "legendFormat": "up {{job}} {{node}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "scrape_duration_seconds",
+          "legendFormat": "duration {{job}} {{node}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "duration.*"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "gNMI samples received per second (remote write)",
+      "description": "Samples Prometheus accepted from gnmic's remote write.",
+      "id": 23,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pv-observe-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 60
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "rate(prometheus_remote_storage_samples_in_total[10s])",
+          "legendFormat": "samples in",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pv-observe-prometheus"
+          },
+          "expr": "sum(rate(prometheus_tsdb_head_samples_appended_total[10s]))",
+          "legendFormat": "appended (all)",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    }
+  ]
+}

@@ -7,9 +7,11 @@
 pub mod ceos;
 pub mod evidence;
 pub mod exec;
+pub mod exporter;
 pub mod frr;
 pub mod kernel;
 pub mod lab;
+pub mod live;
 pub mod probe;
 pub mod router;
 pub mod scenario;
