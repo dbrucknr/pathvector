@@ -785,3 +785,223 @@ fn owed_work_is_run_a_prefix_at_a_time_and_resumes() {
     assert_eq!(steps, 8);
     assert_eq!(withdrawn(&all), group("198.18", 50));
 }
+
+// The dependency index against a model (#522). `LocRib::insert` links a
+// prefix to a next hop only when none of its candidates already uses it, and
+// unlinks it when the last one stops. The model is the definition in the
+// module contract: a prefix depends on a next hop exactly while one of its
+// current candidates uses it. RFC 4271 §9.1.2 then needs a change to a next
+// hop's resolution to re-run selection for every such prefix, and the index
+// exists so that nothing else is re-run.
+
+/// One step of the dependency property.
+#[derive(Debug, Clone)]
+enum DepOp {
+    /// `peer` announces `prefix`, through `NEXT_HOPS[next_hop]` or with no
+    /// next hop; a repeat replaces the peer's candidate.
+    Announce {
+        peer: u8,
+        prefix: usize,
+        next_hop: Option<usize>,
+    },
+    Withdraw {
+        peer: u8,
+        prefix: usize,
+    },
+    /// The peer's session ends: all its candidates go.
+    PeerDown {
+        peer: u8,
+    },
+    /// Add or remove kernel route `route`, then re-resolve to the end.
+    Fib {
+        route: usize,
+    },
+}
+
+/// Distinct addresses: the kernel counts questions per destination address.
+const DEP_PREFIXES: [&str; 6] = [
+    "198.18.0.0/24",
+    "198.18.1.0/24",
+    "198.19.0.0/24",
+    "10.1.1.0/26",
+    "172.16.1.0/28",
+    "203.0.113.0/24",
+];
+
+fn dep_op() -> impl proptest::strategy::Strategy<Value = DepOp> {
+    use proptest::prelude::*;
+    prop_oneof![
+        6 => (1u8..5, 0..DEP_PREFIXES.len(), proptest::option::weighted(0.9, 0..NEXT_HOPS.len()))
+            .prop_map(|(peer, prefix, next_hop)| DepOp::Announce { peer, prefix, next_hop }),
+        2 => (1u8..5, 0..DEP_PREFIXES.len()).prop_map(|(peer, prefix)| DepOp::Withdraw { peer, prefix }),
+        1 => (1u8..5).prop_map(|peer| DepOp::PeerDown { peer }),
+        2 => (0..KERNEL_ROUTES.len()).prop_map(|route| DepOp::Fib { route }),
+    ]
+}
+
+/// The model: for each next hop, the prefixes with a candidate through it.
+fn model_dependents(
+    candidates: &BTreeMap<(u8, usize), Option<usize>>,
+) -> BTreeMap<String, std::collections::BTreeSet<Nlri<Ipv4Addr>>> {
+    let mut out: BTreeMap<String, std::collections::BTreeSet<Nlri<Ipv4Addr>>> = BTreeMap::new();
+    for ((_, prefix), next_hop) in candidates {
+        if let Some(nh) = next_hop {
+            out.entry(NEXT_HOPS[*nh].to_owned())
+                .or_default()
+                .insert(nlri(DEP_PREFIXES[*prefix]));
+        }
+    }
+    out
+}
+
+/// After every step the index equals the model, and a kernel change re-runs
+/// selection for exactly the model's dependents of the next hops whose
+/// longest match it changed (the resolution token, independently of the
+/// index).
+fn check_dependents_match_model(ops: &[DepOp]) -> Result<(), String> {
+    let k = Kernel::new(&[KERNEL_ROUTES[0], KERNEL_ROUTES[3]]);
+    let mut rib = LocRib::new();
+    let mut model: BTreeMap<(u8, usize), Option<usize>> = BTreeMap::new();
+    for (step, op) in ops.iter().enumerate() {
+        match *op {
+            DepOp::Announce {
+                peer: p,
+                prefix,
+                next_hop,
+            } => {
+                let mut route =
+                    RouteBuilder::new(nlri(DEP_PREFIXES[prefix]), Origin::Igp, AsPath::new());
+                if let Some(nh) = next_hop {
+                    route = route.next_hop(NextHop::V4(NEXT_HOPS[nh].parse().unwrap()));
+                }
+                let _ = rib.insert(peer(p), route.build(), &k);
+                model.insert((p, prefix), next_hop);
+            }
+            DepOp::Withdraw { peer: p, prefix } => {
+                let _ = rib.withdraw(&peer(p), &nlri(DEP_PREFIXES[prefix]), &k);
+                model.remove(&(p, prefix));
+            }
+            DepOp::PeerDown { peer: p } => {
+                let _ = rib.withdraw_peer(&peer(p), &k);
+                model.retain(|(q, _), _| *q != p);
+            }
+            DepOp::Fib { route } => {
+                let matches = || -> Vec<_> {
+                    NEXT_HOPS
+                        .iter()
+                        .map(|nh| k.matching(nh.parse().unwrap()))
+                        .collect()
+                };
+                let before = matches();
+                toggle(&k, route);
+                let after = matches();
+                let want = model_dependents(&model);
+                let rerun: std::collections::BTreeSet<Nlri<Ipv4Addr>> = NEXT_HOPS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| before[*i] != after[*i])
+                    .flat_map(|(_, nh)| want.get(*nh).cloned().unwrap_or_default())
+                    .collect();
+                k.forget_asked();
+                let _ = settle(&mut rib, &k);
+                let asked: std::collections::BTreeSet<Nlri<Ipv4Addr>> = DEP_PREFIXES
+                    .iter()
+                    .filter(|p| k.asked(p) > 0)
+                    .map(|p| nlri(p))
+                    .collect();
+                if asked != rerun {
+                    return Err(format!(
+                        "step {step} {op:?}: re-ran {asked:?}, the model's dependents of the changed next hops are {rerun:?}"
+                    ));
+                }
+            }
+        }
+        let got = rib.watched();
+        let want = model_dependents(&model);
+        if got != want {
+            return Err(format!("step {step} {op:?}: index {got:?}\nmodel {want:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn run_dependents_property(cases: u32) -> Result<(), String> {
+    use proptest::test_runner::{Config, TestCaseError, TestRunner};
+    let mut runner = TestRunner::new_with_rng(
+        Config {
+            cases,
+            failure_persistence: None,
+            ..Config::default()
+        },
+        proptest::test_runner::TestRng::deterministic_rng(
+            proptest::test_runner::RngAlgorithm::ChaCha,
+        ),
+    );
+    runner
+        .run(&proptest::collection::vec(dep_op(), 0..60), |ops| {
+            check_dependents_match_model(&ops).map_err(TestCaseError::fail)
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn the_dependency_index_matches_the_candidates_and_a_change_reruns_exactly_them() {
+    run_dependents_property(2_000).unwrap();
+}
+
+#[test]
+fn negative_control_the_dependency_property_fails_when_a_new_next_hop_is_not_linked() {
+    let _on = activate(Mutant::LinkCheckSeesNewCandidate);
+    assert!(run_dependents_property(2_000).is_err());
+}
+
+#[test]
+fn negative_control_the_dependency_property_fails_when_a_replaced_next_hop_stays_linked() {
+    let _on = activate(Mutant::ReplaceKeepsOldNextHopLink);
+    assert!(run_dependents_property(2_000).is_err());
+}
+
+/// The case the change is for: a second peer announcing a prefix through the
+/// next hop the first one uses, and a peer re-announcing through the same
+/// next hop, leave the prefix linked once; a change to that next hop still
+/// re-runs it, and a re-announcement through another next hop moves it.
+#[test]
+fn a_reannouncement_through_a_next_hop_already_used_keeps_the_prefix_dependent() {
+    let k = Kernel::new(&[("10.0.0.0/8", FWD), ("172.16.0.0/12", FWD)]);
+    let mut rib = LocRib::new();
+    let x = NextHop::V4(X.parse().unwrap());
+    let y = NextHop::V4(Y.parse().unwrap());
+    insert(&mut rib, 1, "198.18.0.0/24", X, &k);
+    insert(&mut rib, 2, "198.18.0.0/24", X, &k);
+    insert(&mut rib, 1, "198.18.0.0/24", X, &k);
+    assert_eq!((rib.dependents_of(&x), rib.dependents_of(&y)), (1, 0));
+
+    k.forget_asked();
+    k.add("10.1.0.0/16", Kind::Forward { metric: 5 });
+    let _ = settle(&mut rib, &k);
+    assert!(
+        k.asked("198.18.0.0/24") > 0,
+        "X changed: its dependent re-runs"
+    );
+
+    insert(&mut rib, 1, "198.18.0.0/24", Y, &k);
+    assert_eq!((rib.dependents_of(&x), rib.dependents_of(&y)), (1, 1));
+    insert(&mut rib, 2, "198.18.0.0/24", Y, &k);
+    assert_eq!((rib.dependents_of(&x), rib.dependents_of(&y)), (0, 1));
+}
+
+/// The saving itself (#522): eight peers announcing one prefix through the
+/// same next hop, then each re-announcing it, link it once. Before the
+/// change every announcement linked it, sixteen times.
+#[test]
+fn a_prefix_is_linked_to_a_next_hop_once_however_many_candidates_use_it() {
+    let k = Kernel::new(&[("10.0.0.0/8", FWD)]);
+    let mut rib = LocRib::new();
+    for _ in 0..2 {
+        for p in 1..=8 {
+            insert(&mut rib, p, "198.18.0.0/24", X, &k);
+        }
+    }
+    assert_eq!(rib.watch_links(), 1);
+    assert_eq!(rib.dependents_of(&NextHop::V4(X.parse().unwrap())), 1);
+}
