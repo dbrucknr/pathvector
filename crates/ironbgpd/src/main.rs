@@ -114,12 +114,18 @@ async fn main() {
 
     // Returns if startup fails, something required is lost, or it is asked to
     // stop.
-    match daemon::run(cfg, management, stop).await {
+    std::process::exit(exit_status(daemon::run(cfg, management, stop).await));
+}
+
+/// The process's exit status for how the daemon ended, logging a failure at
+/// ERROR. `daemon/supervision_tests.rs` runs it in a child process.
+fn exit_status(exit: daemon::Exit) -> i32 {
+    match exit {
         daemon::Exit::Failed(failure) => {
             tracing::error!(%failure, "ironbgpd exiting");
-            std::process::exit(1);
+            1
         }
-        daemon::Exit::Stopped(stopped) => std::process::exit(stopped.exit_code()),
+        daemon::Exit::Stopped(stopped) => stopped.exit_code(),
     }
 }
 

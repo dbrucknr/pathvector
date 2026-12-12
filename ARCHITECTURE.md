@@ -312,6 +312,7 @@ is handled as the table below says.
 | Event loop | exit | `event_loop_stopped` |
 | Command processor (`AddPeer` / `RemovePeer`) | exit | `command_processor_stopped` |
 | Management gRPC server | exit | `management_api_stopped` |
+| A management handler, by panic (the state it was changing may be half-changed; ADR-087) | exit | `management_handler_panicked` |
 | Health listener | exit | `health_listener_stopped` |
 | FIB writer, in either FIB mode: installed routes could no longer be withdrawn | exit | `fib_writer_stopped` |
 | One BGP listener | degraded | `bgp_listener_ipv4_down`, `bgp_listener_ipv6_down` |

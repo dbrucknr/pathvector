@@ -269,6 +269,9 @@ pub(crate) struct DaemonState {
     /// The originated-route store (ADR-073): every change to the originated
     /// routes is written to it before it is applied. `None` keeps none.
     pub(crate) originated_store: Option<crate::originated_store::OriginatedStore>,
+    /// Where a management handler that panics is reported; the supervisor
+    /// watches it as a required task (ADR-087).
+    pub(crate) handler_panics: crate::management::HandlerPanics,
     /// The store was begun, or kept, unconfirmed by this start, and every
     /// first OPEN this process sends clears F: it is confirmed once every
     /// configured peer has had a session with this process (#501). Cleared
@@ -567,6 +570,7 @@ impl DaemonState {
             peer_persistence: PeerPersistence::default(),
             sidecar: None,
             originated_store: None,
+            handler_panics: crate::management::HandlerPanics::default(),
             store_awaits_confirmation: false,
             policy_ledger,
             instance_id: DaemonInstanceId::generate(),

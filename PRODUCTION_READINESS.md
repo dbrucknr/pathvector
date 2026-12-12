@@ -436,6 +436,17 @@ panic injected through a test transport (`daemon/session_task_death_tests.rs`).
 No drill has killed a session task in a deployed daemon or against BIRD or
 IOS-XR: there is no production hook to inject the failure.
 
+A management handler that panics ends the daemon as a lost required task (issue
+#528, ADR-087, 2026-12-12): a panic is caught at the management server, logged at
+ERROR with the RPC and the panic message, counted in
+`ironbgpd_task_failures_total{task="management_handler"}`, and the process exits
+with status 1. Before, a handler's state lock was released mid-change and nothing
+noticed. Evidence is in-process, with test-only mutants: a batch that panics after
+its first run, a policy change that panics in its own task (also after its caller
+has gone), and a child process that exits 1 with the ERROR line. A panic while a
+`WatchRoutes` or `WatchPeers` stream is polled is not caught; those streams read
+state.
+
 **Also open:**
 
 - Failure injection is in-process or by occupying ports. No drill has been run

@@ -5695,3 +5695,63 @@ other builds don't warn about it.
   `ipnetx` update that changed its masking would fail them.
 - Kani builds with its own pinned nightly. Bumping Kani is a deliberate change, like
   bumping the clippy toolchain.
+
+---
+
+## ADR-087 — A panic in a management handler ends the daemon as a lost required task
+
+**Date:** 2026-12-12
+**Status:** Accepted
+
+### Context
+
+The gRPC handlers change `DaemonState` under its tokio `RwLock`: the origination
+handlers, a batch's holds (`grpc_batch.rs`, `apply_in_holds` and
+`apply_journalled`), `AddPeer`'s checks, and policy changes
+(`daemon/policy_store.rs`). A tokio lock is not poisoned by a panic. A handler that
+panicked released its guard with the change half made (a batch run applied to the
+Loc-RIB but not yet sent to peers, or a policy stored in the ledger but not in the
+peer's defaults), and the panic unwound only that connection's task. The management
+server, which the supervisor watches, kept running, so nothing reacted: no exit, no
+metric, no `/readyz` change (issue #528). A policy change runs in a task of its own,
+so that a call its client abandons still finishes; its panic came back as a
+`JoinError`, turned into an `INTERNAL` answer, or was lost with no one waiting.
+
+### Decision
+
+The management server's outermost layer, `management::CatchPanic`, catches a panic
+of any request's future (and of the service's `call`), answers the request
+`INTERNAL`, and reports `"<method> panicked: <message>"` to `HandlerPanics`, held in
+`DaemonState`. A policy change catches a panic inside its own task and reports it
+the same way, so a change whose caller has gone is reported too; a `JoinError`
+that is a panic is reported as well. The supervisor watches `HandlerPanics` as
+`Task::ManagementHandler`, a required task: the first report is logged at ERROR,
+counted in `ironbgpd_task_failures_total{task="management_handler"}`, recorded as
+`management_handler_panicked`, and the process exits with status 1.
+
+The panic strategy stays `unwind`. `panic = "abort"` would also end the process
+on a session task's panic, which ADR-032 recovers from.
+
+### Options considered
+
+- **Recover in place**: roll the state back or forward after the panic. No code
+  knows how far the handler got, so neither direction is safe.
+- **`panic = "abort"`**: simpler, but ends ADR-032's recovery of a session task and
+  gives no ERROR line naming the handler.
+- **`catch_unwind` around each handler that changes state**: the same effect,
+  but every new handler would have to remember it. The layer covers every RPC.
+
+### Consequences
+
+- A defect in a handler ends the daemon, as one in the event loop does, rather
+  than leaving the RIB and Adj-RIB-Out in disagreement until a restart. The exit
+  is abrupt, as for any required task (no NOTIFICATION).
+- Not covered: a panic while a `WatchRoutes` or `WatchPeers` stream is polled for
+  its next message, which happens outside the request's future. Those streams
+  read state.
+- A panic while a batch is judged on the blocking pool (`off_the_runtime`) is
+  still answered `INTERNAL` without ending the daemon: judging changes nothing.
+- Tests: `daemon/supervision_tests.rs` (a batch that panics after one run is fatal,
+  named and counted; without the layer it goes unnoticed; a child process exits 1
+  with the ERROR line), `daemon/policy_cancel_tests.rs` (a policy change's panic is
+  reported, also after its caller has gone), and `management/catch_panic.rs`.

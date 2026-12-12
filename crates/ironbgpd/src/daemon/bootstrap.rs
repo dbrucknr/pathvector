@@ -686,6 +686,13 @@ where
         )));
     }
     supervisor.watch(Task::ManagementApi, tokio::spawn(server));
+    // A handler's panic can leave the state half-changed: it ends the daemon
+    // as the loss of a required task would (ADR-087).
+    let handler_panics = state.read().await.handler_panics.clone();
+    supervisor.watch(
+        Task::ManagementHandler,
+        tokio::spawn(handler_panics.first()),
+    );
 
     start_rpki(
         cfg.daemon.rpki.clone(),

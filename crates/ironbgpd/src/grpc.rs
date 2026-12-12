@@ -35,7 +35,7 @@ use crate::{
         DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome, change_policy,
         list_stored_policies,
     },
-    management::{AccessGate, CountTooLarge, ManagementListener},
+    management::{AccessGate, CatchPanic, CountTooLarge, ManagementListener},
     persistence::{Action, Direction, Persistence},
 };
 
@@ -2685,7 +2685,10 @@ pub(crate) async fn serve_on(
         state: Arc::clone(&state),
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
-    let store = state.read().await.originated_store.clone();
+    let (store, panics) = {
+        let s = state.read().await;
+        (s.originated_store.clone(), s.handler_panics.clone())
+    };
     let origination_svc = OriginationServiceServer::new(OriginationServiceImpl {
         state: Arc::clone(&state),
         holds: batch::Holds::daemon(listener.lifecycle.clone()),
@@ -2731,6 +2734,9 @@ pub(crate) async fn serve_on(
     };
 
     if let Err(e) = server
+        // Outermost, so that a panic anywhere in a request is caught
+        // (ADR-087).
+        .layer(CatchPanic::new(panics))
         .layer(CountTooLarge)
         .layer(AccessGate::new(policy, listener.lifecycle.clone()))
         .add_service(peer_svc)

@@ -1749,3 +1749,190 @@ async fn a_second_request_abandons_the_shutdown() {
     assert!(matches!(stopped.outcome, StopOutcome::Abandoned));
     assert_eq!(stopped.exit_code(), 1);
 }
+
+// ── A panicking management handler (#528, ADR-087) ───────────────────────
+
+const ORIGINATE_ROUTES: &str = "/ironbgp.v1.OriginationService/OriginateRoutes";
+const BATCH_PANIC: &str = "injected panic in a batch hold after one run (#528)";
+
+/// A batch of three routes, through the real gRPC server.
+async fn originate_a_batch(ports: &Ports) -> bool {
+    let route = |prefix: &str| ironbgp_client::types::OriginateRouteParams {
+        prefix: prefix.to_owned(),
+        next_hop: "192.0.2.1".to_owned(),
+        origin: ironbgp_client::types::Origin::Igp,
+        communities: vec![],
+        large_communities: vec![],
+        extended_communities: vec![],
+        local_pref: None,
+        med: None,
+        next_hop_requirement: Default::default(),
+    };
+    let batch = ["198.51.100.0/24", "203.0.113.0/24", "192.0.2.128/25"]
+        .map(route)
+        .to_vec();
+    client(ports).originate_routes(batch).await.is_ok()
+}
+
+/// The value of `ironbgpd_task_failures_total{task}` in `snapshot`.
+fn task_failures(
+    snapshot: metrics_util::debugging::Snapshot,
+    task: &str,
+) -> Option<metrics_util::debugging::DebugValue> {
+    snapshot
+        .into_vec()
+        .into_iter()
+        .find(|(key, ..)| {
+            key.key().name() == "ironbgpd_task_failures_total"
+                && key.key().labels().any(|l| l.value() == task)
+        })
+        .map(|(.., value)| value)
+}
+
+/// A batch handler that panics with its first run applied ends the daemon as
+/// the loss of a required task: the supervisor returns a `FatalFailure`
+/// naming the method and the panic, `/readyz` says why, and the failure is
+/// counted. Before #528 the panic unwound only the connection's task, and the
+/// daemon ran on with the state half-changed: `fatal` timed out.
+#[test]
+fn a_management_handler_panic_is_fatal_named_and_counted() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (failure, report) = metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let (daemon, ports) = start_free(|_| String::new()).await;
+            daemon.ready().await;
+            crate::metrics::init_task_failures();
+            assert_eq!(
+                task_failures(snapshotter.snapshot(), "management_handler"),
+                Some(DebugValue::Counter(0)),
+                "the counter exists before the failure"
+            );
+            // The handlers run on this thread (a current-thread runtime), so
+            // the mutant reaches them.
+            let _panics = super::mutants::activate(super::mutants::Mutant::BatchPanicsAfterARun);
+            assert!(!originate_a_batch(&ports).await, "the batch succeeded");
+            daemon.fatal().await
+        })
+    });
+    assert_eq!(failure.cause, Cause::TaskLost(Task::ManagementHandler));
+    assert!(
+        failure.detail.contains(ORIGINATE_ROUTES),
+        "{}",
+        failure.detail
+    );
+    assert!(failure.detail.contains(BATCH_PANIC), "{}", failure.detail);
+    assert_eq!(report.failed[0].reason, "management_handler_panicked");
+    assert!(!report.live);
+    assert_eq!(
+        task_failures(snapshotter.snapshot(), "management_handler"),
+        Some(DebugValue::Counter(1))
+    );
+}
+
+/// Negative control: without the catch-panic layer (`Mutant::PanicsUncaught`,
+/// which is the server before #528) the same panic goes unnoticed, and the
+/// daemon is still running and ready after the wait `fatal` allows.
+#[tokio::test]
+async fn without_the_layer_the_panic_goes_unnoticed() {
+    let _uncaught = super::mutants::activate(super::mutants::Mutant::PanicsUncaught);
+    let (daemon, ports) = start_free(|_| String::new()).await;
+    daemon.ready().await;
+    let _panics = super::mutants::activate(super::mutants::Mutant::BatchPanicsAfterARun);
+    assert!(!originate_a_batch(&ports).await, "the batch succeeded");
+    let run = tokio::time::timeout(Duration::from_secs(3), daemon.run).await;
+    assert!(run.is_err(), "the daemon ended");
+    let report = daemon.health.report();
+    assert!(report.live && report.ready, "{report:?}");
+}
+
+/// ADR-032's control: a session task's panic is still recovered, not fatal.
+/// A panic strategy of `abort` would end the process instead, so no profile
+/// may set one.
+#[test]
+fn no_profile_aborts_on_panic() {
+    let workspace =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml")).unwrap();
+    let crate_manifest =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    for (name, text) in [("workspace", workspace), ("ironbgpd", crate_manifest)] {
+        let aborts = text
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or("").replace(' ', ""))
+            .any(|line| line == "panic=\"abort\"");
+        assert!(!aborts, "the {name} manifest sets panic = \"abort\"");
+    }
+}
+
+const HANDLER_PANIC_CHILD: &str = "IRONBGPD_TEST_HANDLER_PANIC_CHILD";
+const HANDLER_PANIC_TEST: &str =
+    "daemon::supervision_tests::a_management_handler_panic_exits_the_process_with_an_error_line";
+
+/// The process: a handler's panic ends it with status 1 and an ERROR line
+/// that names the method and the panic, through `exit_status`, the function
+/// `main` ends with. The test runs itself in a child process, since the
+/// daemon's exit is the end of that process; the injected panic is a test
+/// build's mutant, so the child is this test binary, not `ironbgpd`.
+#[test]
+fn a_management_handler_panic_exits_the_process_with_an_error_line() {
+    if std::env::var_os(HANDLER_PANIC_CHILD).is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter(crate::log_filter_for(None))
+            .with_ansi(false)
+            .init();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let exit = runtime.block_on(async {
+            let (daemon, ports) = start_free(|_| String::new()).await;
+            daemon.ready().await;
+            let _panics = super::mutants::activate(super::mutants::Mutant::BatchPanicsAfterARun);
+            originate_a_batch(&ports).await;
+            tokio::time::timeout(Duration::from_secs(10), daemon.run)
+                .await
+                .expect("the daemon kept running")
+                .expect("run_until panicked")
+        });
+        std::process::exit(crate::exit_status(exit));
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            HANDLER_PANIC_TEST,
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(HANDLER_PANIC_CHILD, "1")
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let exiting = text
+        .lines()
+        .find(|line| line.contains("ironbgpd exiting"))
+        .unwrap_or_else(|| panic!("no exit line:\n{text}"));
+    assert!(exiting.contains("ERROR"), "{exiting}");
+    assert!(exiting.contains("management_handler"), "{exiting}");
+    assert!(exiting.contains(ORIGINATE_ROUTES), "{exiting}");
+    assert!(exiting.contains(BATCH_PANIC), "{exiting}");
+    let caught = text
+        .lines()
+        .find(|line| line.contains("management handler panicked"))
+        .unwrap_or_else(|| panic!("no line for the panic:\n{text}"));
+    assert!(
+        caught.contains("ERROR") && caught.contains(ORIGINATE_ROUTES),
+        "{caught}"
+    );
+}
