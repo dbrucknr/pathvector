@@ -115,18 +115,29 @@ impl DaemonState {
         if eor == Some(AfiSafi::IPV4_UNICAST) {
             tracing::info!(peer = %peer_ip, "received IPv4 End-of-RIB marker (RFC 4724 §2)");
             Arc::make_mut(&mut self.rib).eor_received.insert(peer_ip);
-            // RFC 4724 §4.2 — EOR ends the GR re-establishment window.  Any
-            // NLRIs still in the stale set were not refreshed by the peer and
-            // must be withdrawn now.
-            if let Some(stale) = self.gr.stale_nlri.remove(&peer_ip) {
+            // RFC 4724 §4.2: "Once the End-of-RIB marker for an address family
+            // is received from the peer, it MUST immediately remove any routes
+            // from the peer that are still marked as stale for that address
+            // family." The Adj-RIB-In's mark decides, whichever encoding
+            // refreshed the route.
+            if let Some(awaited) = self.gr.stale_nlri.remove(&peer_ip) {
+                let held = awaited.len();
+                let stale = gr::still_stale_among(self.adj_ribs_in.get(&peer_ip), awaited);
                 let count = stale.len();
                 if count > 0 {
+                    // At most once per family per re-establishment: the
+                    // awaited set is taken above, so a later End-of-RIB finds
+                    // none.
                     tracing::info!(
                         peer = %peer_ip,
+                        afi_safi = %AfiSafi::IPV4_UNICAST,
+                        reason = "end_of_rib",
                         withdrawn = count,
+                        kept = held - count,
                         "EOR received after GR re-establishment — withdrawing \
                          {count} stale NLRI(s) not refreshed by peer"
                     );
+                    gr::count_stale_removed(peer_ip, AfiSafi::IPV4_UNICAST, "end_of_rib", count);
                     self.prune_stale_nlri(peer_ip, &stale);
                 }
             }
@@ -139,15 +150,25 @@ impl DaemonState {
         if eor == Some(AfiSafi::IPV6_UNICAST) {
             tracing::info!(peer = %peer_ip, "received IPv6 unicast End-of-RIB marker (RFC 4724 §2)");
             Arc::make_mut(&mut self.rib).eor_received_v6.insert(peer_ip);
-            if let Some(stale) = self.gr.stale_nlri_v6.remove(&peer_ip) {
+            // RFC 4724 §4.2, as for IPv4 above.
+            if let Some(awaited) = self.gr.stale_nlri_v6.remove(&peer_ip) {
+                let held = awaited.len();
+                let stale = gr::still_stale_among(self.adj_ribs_in_v6.get(&peer_ip), awaited);
                 let count = stale.len();
                 if count > 0 {
+                    // At most once per family per re-establishment: the
+                    // awaited set is taken above, so a later End-of-RIB finds
+                    // none.
                     tracing::info!(
                         peer = %peer_ip,
+                        afi_safi = %AfiSafi::IPV6_UNICAST,
+                        reason = "end_of_rib",
                         withdrawn = count,
+                        kept = held - count,
                         "IPv6 EOR received after GR re-establishment — withdrawing \
                          {count} stale IPv6 NLRI(s) not refreshed by peer"
                     );
+                    gr::count_stale_removed(peer_ip, AfiSafi::IPV6_UNICAST, "end_of_rib", count);
                     self.prune_stale_nlri_v6(peer_ip, &stale);
                 }
             }
@@ -275,28 +296,6 @@ impl DaemonState {
             .adj_ribs_in_v6
             .get_mut(&peer_ip)
             .unwrap_or(&mut scratch_v6);
-
-        // RFC 4724 §4.2 — during GR re-establishment, any NLRI the peer
-        // re-announces is no longer stale.  Remove it from the tracking sets so
-        // it is not withdrawn when EOR arrives.
-        if let Some(stale) = self.gr.stale_nlri.get_mut(&peer_ip) {
-            for nlri in &msg.announced {
-                stale.remove(nlri);
-            }
-        }
-        if let Some(stale_v6) = self.gr.stale_nlri_v6.get_mut(&peer_ip) {
-            for attr in &msg.attributes {
-                if let PathAttribute::MpReachNlri(m) = attr
-                    && m.afi_safi == AfiSafi::IPV6_UNICAST
-                {
-                    for p in &m.prefixes {
-                        if let Prefix::V6(nlri) = p {
-                            stale_v6.remove(nlri);
-                        }
-                    }
-                }
-            }
-        }
 
         // Split mutable borrows across distinct struct fields explicitly so the
         // borrow checker can verify they don't alias.

@@ -49,6 +49,13 @@
 //! The last three then send no route and no End-of-RIB, so only the §4.2
 //! rule can remove anything.
 //!
+//! - `reconnect-f-set-mp` — as `reconnect-f-set`, but for IPv4 and IPv6
+//!   unicast together, every route in MP_REACH_NLRI (RFC 4760), both sessions.
+//!   Two IPv6 routes join the two IPv4 ones; the first of each family is
+//!   re-announced, and `eor` sends both End-of-RIB markers. A route refreshed
+//!   in MP_REACH_NLRI is no longer stale and must survive its End-of-RIB
+//!   (RFC 4724 §4.2). An optional second argument is the IPv6 next hop.
+//!
 //! `relay <address>` is not a speaker but a byte-for-byte TCP relay to a real
 //! one. It logs the Graceful Restart Capability of each OPEN the real speaker
 //! sends, and takes `drop` / `resume` to end a session without either
@@ -61,16 +68,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use ironbgp_session::framing::BgpCodec;
 use ironbgp_session::message::{
-    BgpMessage, Capability, GracefulRestartFamily, OpenMessage, PathAttribute, UpdateMessage,
+    BgpMessage, Capability, GracefulRestartFamily, MpReachNlri, MpUnreachNlri, OpenMessage,
+    PathAttribute, Prefix, UpdateMessage,
 };
-use ironbgp_types::{AfiSafi, AsPath, Asn, Origin};
+use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Origin};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
@@ -96,6 +104,15 @@ const UNREFRESHED_PREFIX: &str = "10.150.1.0/24";
 /// Restart Time of the `reconnect-*` scenarios. Long enough that its expiry
 /// cannot be what removes a route during a test.
 const RECONNECT_RESTART_TIME: u16 = 120;
+/// The IPv6 counterparts of [`TEST_PREFIX`] and [`UNREFRESHED_PREFIX`] in
+/// `reconnect-f-set-mp`. Kept in sync manually with `GR_KEPT_PREFIX_V6` and
+/// `GR_DROPPED_PREFIX_V6` in `tools/ironbgp-e2e/src/lib.rs`.
+const TEST_PREFIX_V6: &str = "2001:db8:150::/48";
+const UNREFRESHED_PREFIX_V6: &str = "2001:db8:151::/48";
+/// The IPv6 next hop of `reconnect-f-set-mp`'s routes when no second argument
+/// gives one. The harness passes an address of the test network's IPv6 subnet,
+/// so that ironbgpd can resolve it and the routes are eligible.
+const NEXT_HOP_V6: &str = "2001:db8::1";
 
 #[tokio::main]
 async fn main() {
@@ -181,10 +198,20 @@ async fn do_handshake(stream: TcpStream, restart_time: u16) -> Framed<TcpStream,
 
 /// Answers an already-received OPEN and waits for the peer's KEEPALIVE.
 async fn complete_handshake(framed: &mut Framed<TcpStream, BgpCodec>, gr: Option<Capability>) {
-    let mut capabilities = vec![
-        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
-        Capability::FourByteAsn(u32::from(MOCK_AS)),
-    ];
+    complete_handshake_with(framed, gr, &[AfiSafi::IPV4_UNICAST]).await;
+}
+
+/// [`complete_handshake`] advertising Multiprotocol for `families`.
+async fn complete_handshake_with(
+    framed: &mut Framed<TcpStream, BgpCodec>,
+    gr: Option<Capability>,
+    families: &[AfiSafi],
+) {
+    let mut capabilities: Vec<Capability> = families
+        .iter()
+        .map(|&f| Capability::MultiProtocol(f))
+        .collect();
+    capabilities.push(Capability::FourByteAsn(u32::from(MOCK_AS)));
     capabilities.extend(gr);
     let our_open = OpenMessage {
         version: 4,
@@ -290,6 +317,8 @@ async fn restart_time_zero_delayed_eor(stream: TcpStream, eor_release: Arc<Notif
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecondOpen {
     ForwardingSet,
+    /// [`Self::ForwardingSet`] for both unicast families, in MP_REACH_NLRI.
+    ForwardingSetMp,
     ForwardingClear,
     FamilyNotListed,
     NoCapability,
@@ -299,6 +328,7 @@ impl SecondOpen {
     fn from_name(name: &str) -> Self {
         match name {
             "f-set" => Self::ForwardingSet,
+            "f-set-mp" => Self::ForwardingSetMp,
             "f-clear" => Self::ForwardingClear,
             "family-not-listed" => Self::FamilyNotListed,
             "no-capability" => Self::NoCapability,
@@ -309,6 +339,7 @@ impl SecondOpen {
     fn capability(self) -> Option<Capability> {
         match self {
             Self::ForwardingSet => Some(reconnect_capability(AfiSafi::IPV4_UNICAST, true)),
+            Self::ForwardingSetMp => Some(both_families_capability()),
             Self::ForwardingClear => Some(reconnect_capability(AfiSafi::IPV4_UNICAST, false)),
             Self::FamilyNotListed => Some(reconnect_capability(AfiSafi::IPV6_UNICAST, true)),
             Self::NoCapability => None,
@@ -324,6 +355,65 @@ fn reconnect_capability(afi_safi: AfiSafi, forwarding_preserved: bool) -> Capabi
             afi_safi,
             forwarding_preserved,
         }],
+    }
+}
+
+/// GR for IPv4 and IPv6 unicast, F set on both.
+fn both_families_capability() -> Capability {
+    Capability::GracefulRestart {
+        restart_flags: 0x00,
+        restart_time: RECONNECT_RESTART_TIME,
+        families: [AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST]
+            .into_iter()
+            .map(|afi_safi| GracefulRestartFamily {
+                afi_safi,
+                forwarding_preserved: true,
+            })
+            .collect(),
+    }
+}
+
+/// `prefix` (IPv4 or IPv6 unicast) announced in MP_REACH_NLRI, an IPv6 one
+/// with `next_hop_v6`.
+fn announce_mp(prefix: &str, next_hop_v6: Ipv6Addr) -> UpdateMessage {
+    let (afi_safi, next_hop, prefix) = if prefix.contains(':') {
+        (
+            AfiSafi::IPV6_UNICAST,
+            NextHop::V6(next_hop_v6),
+            Prefix::V6(prefix.parse().expect("valid prefix literal")),
+        )
+    } else {
+        (
+            AfiSafi::IPV4_UNICAST,
+            NextHop::V4(MOCK_BGP_ID),
+            Prefix::V4(prefix.parse().expect("valid prefix literal")),
+        )
+    };
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(u32::from(MOCK_AS))])),
+            PathAttribute::MpReachNlri(MpReachNlri {
+                afi_safi,
+                next_hop,
+                prefixes: vec![prefix],
+            }),
+        ],
+        announced: vec![],
+    }
+}
+
+/// RFC 4724 §2: the IPv6 unicast End-of-RIB marker, an UPDATE holding only an
+/// empty MP_UNREACH_NLRI for AFI 2, SAFI 1.
+fn end_of_rib_v6() -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![PathAttribute::MpUnreachNlri(MpUnreachNlri {
+            afi_safi: AfiSafi::IPV6_UNICAST,
+            prefixes: vec![],
+        })],
+        announced: vec![],
     }
 }
 
@@ -397,6 +487,14 @@ async fn send_update(framed: &mut Framed<TcpStream, BgpCodec>, update: UpdateMes
 }
 
 async fn reconnect(second: SecondOpen) {
+    if second == SecondOpen::ForwardingSetMp {
+        let next_hop = std::env::args()
+            .nth(2)
+            .unwrap_or_else(|| NEXT_HOP_V6.to_owned())
+            .parse()
+            .expect("an IPv6 next hop");
+        return reconnect_mp(next_hop).await;
+    }
     let mut commands = control_commands().await;
     let listener = TcpListener::bind("0.0.0.0:179").await.expect("bind :179");
     println!("mock_bgp_gr_peer (reconnect, {second:?}) listening on :179");
@@ -531,4 +629,46 @@ fn log_upstream_open(message: &BgpMessage) {
         }
     }
     println!("upstream OPEN: {described}");
+}
+
+/// `reconnect-f-set-mp`: both unicast families, every route in MP_REACH_NLRI.
+async fn reconnect_mp(next_hop_v6: Ipv6Addr) {
+    const BOTH: [AfiSafi; 2] = [AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST];
+    let mut commands = control_commands().await;
+    let listener = TcpListener::bind("0.0.0.0:179").await.expect("bind :179");
+    println!("mock_bgp_gr_peer (reconnect, ForwardingSetMp) listening on :179");
+
+    let mut framed = next_open(&listener).await;
+    complete_handshake_with(&mut framed, Some(both_families_capability()), &BOTH).await;
+    for prefix in [
+        TEST_PREFIX,
+        UNREFRESHED_PREFIX,
+        TEST_PREFIX_V6,
+        UNREFRESHED_PREFIX_V6,
+    ] {
+        send_update(&mut framed, announce_mp(prefix, next_hop_v6)).await;
+    }
+    send_update(&mut framed, end_of_rib()).await;
+    send_update(&mut framed, end_of_rib_v6()).await;
+    println!("first session established; announced four routes in MP_REACH_NLRI and End-of-RIB");
+
+    keep_alive_until(&mut framed, &mut commands, "drop").await;
+    drop(framed);
+    println!("dropped the first session without a NOTIFICATION");
+
+    expect_command(&mut commands, "resume").await;
+    let mut framed = next_open(&listener).await;
+    complete_handshake_with(&mut framed, Some(both_families_capability()), &BOTH).await;
+    println!("second session established (ForwardingSetMp)");
+
+    send_update(&mut framed, announce_mp(TEST_PREFIX, next_hop_v6)).await;
+    send_update(&mut framed, announce_mp(TEST_PREFIX_V6, next_hop_v6)).await;
+    println!(
+        "re-announced {TEST_PREFIX} and {TEST_PREFIX_V6} in MP_REACH_NLRI; holding End-of-RIB"
+    );
+    keep_alive_until(&mut framed, &mut commands, "eor").await;
+    send_update(&mut framed, end_of_rib()).await;
+    send_update(&mut framed, end_of_rib_v6()).await;
+    println!("sent both End-of-RIB markers");
+    hold_forever(framed).await;
 }

@@ -15,10 +15,16 @@ pub(crate) struct GracefulRestartState {
     /// Present while ironbgpd holds stale routes from an uncleanly-terminated
     /// GR-capable peer.  Removed on re-establishment or deadline expiry.
     pub(crate) deadlines: HashMap<IpAddr, Instant>,
-    /// NLRIs snapshotted from AdjRibIn at GR re-establishment time (IPv4).
+    /// The IPv4 routes held stale when the peer's session came back: what its
+    /// End-of-RIB is awaited for. Taken from the Adj-RIB-In at
+    /// re-establishment; cleared on End-of-RIB, deadline expiry, or peer
+    /// removal.
     ///
-    /// Routes that are not refreshed by the peer before its EOR are withdrawn on
-    /// EOR receipt.  Cleared on EOR, deadline expiry, or peer removal.
+    /// It names the routes End-of-RIB may remove, not the ones it does: a
+    /// route the peer has refreshed since stays listed, and End-of-RIB removes
+    /// only those its Adj-RIB-In still marks stale ([`still_stale_among`]).
+    /// The mark is the one record of staleness, so a refresh counts whatever
+    /// encoding carried it (classic NLRI or MP_REACH_NLRI).
     pub(crate) stale_nlri: HashMap<IpAddr, HashSet<Nlri<Ipv4Addr>>>,
     /// IPv6 counterpart of `stale_nlri` — same lifecycle, v6 NLRIs only.
     pub(crate) stale_nlri_v6: HashMap<IpAddr, HashSet<Nlri<Ipv6Addr>>>,
@@ -180,6 +186,50 @@ fn expired_routes<A: ironbgp_types::IpAddress>(
     stale
 }
 
+/// The prefixes of `awaited` that `adj_rib_in` still marks stale: what an
+/// End-of-RIB removes.
+///
+/// RFC 4724 §4.2: "The Receiving Speaker MUST replace the stale routes by the
+/// routing updates received from the peer. Once the End-of-RIB marker for an
+/// address family is received from the peer, it MUST immediately remove any
+/// routes from the peer that are still marked as stale for that address
+/// family." A route the peer has replaced, in any encoding, has lost its mark
+/// and stays; one it withdrew is gone already.
+pub(super) fn still_stale_among<A: ironbgp_types::IpAddress>(
+    adj_rib_in: Option<&AdjRibIn<A>>,
+    mut awaited: HashSet<Nlri<A>>,
+) -> HashSet<Nlri<A>> {
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::EndOfRibIgnoresRefresh) {
+        return awaited;
+    }
+    match adj_rib_in {
+        Some(adj) => awaited.retain(|nlri| adj.get(nlri).is_some_and(|r| r.staleness.is_stale())),
+        None => awaited.clear(),
+    }
+    awaited
+}
+
+/// Counts `count` stale routes of `peer_ip` removed for `reason`
+/// (`ironbgpd_bgp_gr_stale_routes_removed_total`).
+pub(super) fn count_stale_removed(
+    peer_ip: IpAddr,
+    family: AfiSafi,
+    reason: &'static str,
+    count: usize,
+) {
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::StaleRemovalUncounted) {
+        return;
+    }
+    let family = if family == AfiSafi::IPV6_UNICAST {
+        "ipv6_unicast"
+    } else {
+        "ipv4_unicast"
+    };
+    crate::metrics::on_gr_stale_removed(peer_ip, family, reason, count);
+}
+
 /// The prefixes in `adj_rib_in` that are still marked stale.
 fn still_stale<A: ironbgp_types::IpAddress>(adj_rib_in: &AdjRibIn<A>) -> HashSet<Nlri<A>> {
     adj_rib_in
@@ -228,9 +278,12 @@ impl DaemonState {
             }
             tracing::warn!(
                 peer = %peer_ip,
+                afi_safi = %AfiSafi::IPV4_UNICAST,
+                reason = "stale_timer",
                 withdrawn = expired.len(),
                 "stale timer expired — removing stale IPv4 routes (RFC 8538 §4.1)"
             );
+            count_stale_removed(peer_ip, AfiSafi::IPV4_UNICAST, "stale_timer", expired.len());
             if let Some(awaited) = self.gr.stale_nlri.get_mut(&peer_ip) {
                 awaited.retain(|nlri| !expired.contains(nlri));
             }
@@ -244,9 +297,12 @@ impl DaemonState {
             }
             tracing::warn!(
                 peer = %peer_ip,
+                afi_safi = %AfiSafi::IPV6_UNICAST,
+                reason = "stale_timer",
                 withdrawn = expired.len(),
                 "stale timer expired — removing stale IPv6 routes (RFC 8538 §4.1)"
             );
+            count_stale_removed(peer_ip, AfiSafi::IPV6_UNICAST, "stale_timer", expired.len());
             if let Some(awaited) = self.gr.stale_nlri_v6.get_mut(&peer_ip) {
                 awaited.retain(|nlri| !expired.contains(nlri));
             }
