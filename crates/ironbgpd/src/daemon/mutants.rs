@@ -135,6 +135,16 @@ pub(crate) enum Mutant {
     /// later changes already pending: it waits behind a batch's backlog, as
     /// before ADR-082.
     SingleChangesNotAhead,
+    /// A management batch holds the originated-route store's journal from
+    /// before its first hold until after its last, as before #523: a single
+    /// change waits for the whole batch.
+    BatchHoldsJournal,
+    /// A management batch takes the journal per hold but writes all of its
+    /// records at once: its originations before its first hold, its
+    /// withdrawals after its last (#523's rejected alternative). A single
+    /// change between two holds can then be written in another order than
+    /// it is applied.
+    BatchWrittenWhole,
 }
 
 thread_local! {

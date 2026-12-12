@@ -21,11 +21,19 @@
 //!
 //! **The rules:**
 //!
-//! - Every accepted change is written and flushed **before** it is applied
-//!   (`Journal::persist`), in the order it is applied. So the file holds every
-//!   route a peer could have been sent, and possibly changes that were
-//!   requested and never applied (refused, or cut off by a stop). A superset
-//!   of what was advertised keeps the claim true.
+//! - Every accepted change is written and flushed (`Journal::persist`) under
+//!   the [`Journal`], held from before the change is written until after it
+//!   is applied, so the file's order is the order changes were applied in. An
+//!   origination is written **before** it is applied, a withdrawal **after**.
+//!   So the file holds every route a peer could have been sent, and possibly
+//!   changes that were requested and never applied (cut off by a stop or a
+//!   caller that went away). A superset of what was advertised keeps the claim
+//!   true.
+//! - A batch takes the journal for one hold of the state lock at a time, and
+//!   writes only what that hold applies (`grpc_batch::apply_journalled`), so
+//!   a single change waits for one hold of a batch, not for the batch
+//!   (ADR-064). [`journal_for_single`](OriginatedStore::journal_for_single)
+//!   counts the batch holds a single change waited through.
 //! - A start that reads the file intact appends a [`Kind::Mark`]: everything
 //!   before the last mark is the previous processes' state, stale.
 //! - A file that is missing, damaged, unreadable or not a regular file gives
@@ -69,6 +77,8 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use ironbgp_types::Nlri;
@@ -239,6 +249,17 @@ impl Changes {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Bytes encoded so far: where the next record will start.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// A copy of the records in `bytes`, which must start and end on record
+    /// boundaries taken from [`len`](Self::len).
+    pub(crate) fn part(&self, bytes: std::ops::Range<usize>) -> Self {
+        Self(self.0[bytes].to_vec())
     }
 
     #[cfg(test)]
@@ -634,6 +655,35 @@ pub(crate) struct OriginatedStore {
     writer: Arc<Mutex<Slot>>,
     disk: Arc<dyn Disk>,
     on_failure: OnFailure,
+    /// Holds of the state lock a batch has finished under the journal
+    /// ([`Journal::batch_hold_applied`]). A single change reads it when it
+    /// joins the journal's queue and when it is granted the journal.
+    batch_holds: Arc<AtomicU64>,
+    /// Test only: what each [`journal_for_single`](Self::journal_for_single)
+    /// waited, in the order granted.
+    #[cfg(test)]
+    pub(crate) single_waits: Arc<std::sync::Mutex<Vec<Waited>>>,
+}
+
+/// What a single change waited for the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Waited {
+    /// Holds of the state lock that batches finished under the journal after
+    /// the change joined the journal's queue and before it was granted. The
+    /// journal is first in, first out and a batch holds it for one hold at a
+    /// time, so at most 1 (ADR-064).
+    pub(crate) batch_holds: u64,
+    /// From asking for the journal to holding it.
+    pub(crate) time: Duration,
+    /// Test only: the change's place in the traced locks' one order of
+    /// events (`lock_timing::trace::sequence`) once it was in the journal's
+    /// queue (`None` if it got the journal at once), and once it held it. A
+    /// test counts the batch holds between them from the state lock's trace,
+    /// without relying on [`batch_holds`](Self::batch_holds).
+    #[cfg(test)]
+    pub(crate) queued: Option<u64>,
+    #[cfg(test)]
+    pub(crate) granted: u64,
 }
 
 /// The right to write the next changes, held from before they are written
@@ -725,6 +775,9 @@ impl OriginatedStore {
             writer: Arc::new(Mutex::new(Slot::Ready(writer))),
             disk,
             on_failure,
+            batch_holds: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            single_waits: Arc::default(),
         });
         (store, opened)
     }
@@ -735,6 +788,54 @@ impl OriginatedStore {
             store: self,
             writer: self.writer.lock().await,
         }
+    }
+
+    /// [`journal`](Self::journal), for a single change: also what it waited
+    /// for. The batch holds are counted from when the request is in the
+    /// mutex's queue (its first poll found the mutex taken, which queues it),
+    /// so a thread descheduled before it asked cannot add holds it did not
+    /// wait for.
+    pub(crate) async fn journal_for_single(&self) -> (Journal<'_>, Waited) {
+        use std::future::Future as _;
+        use std::task::Poll;
+        let asked = Instant::now();
+        let mut lock = std::pin::pin!(self.writer.lock());
+        let first = std::future::poll_fn(|cx| Poll::Ready(lock.as_mut().poll(cx))).await;
+        #[cfg(test)]
+        let mut queued_at = None;
+        let (writer, batch_holds) = match first {
+            Poll::Ready(writer) => (writer, 0),
+            Poll::Pending => {
+                #[cfg(test)]
+                {
+                    queued_at = Some(crate::lock_timing::trace::sequence());
+                }
+                let queued = self.batch_holds.load(Ordering::SeqCst);
+                let writer = lock.await;
+                let granted = self.batch_holds.load(Ordering::SeqCst);
+                (writer, granted - queued)
+            }
+        };
+        let waited = Waited {
+            batch_holds,
+            time: asked.elapsed(),
+            #[cfg(test)]
+            queued: queued_at,
+            #[cfg(test)]
+            granted: crate::lock_timing::trace::sequence(),
+        };
+        #[cfg(test)]
+        self.single_waits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(waited);
+        (
+            Journal {
+                store: self,
+                writer,
+            },
+            waited,
+        )
     }
 
     /// Whether the store is still being kept.
@@ -909,6 +1010,12 @@ impl OriginatedStore {
 }
 
 impl Journal<'_> {
+    /// A batch finished one hold of the state lock under this journal. Counted
+    /// for [`OriginatedStore::journal_for_single`].
+    pub(crate) fn batch_hold_applied(&self) {
+        self.store.batch_holds.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Writes `changes` and flushes them. On failure the store is invalidated
     /// and off for the rest of the process, and the caller applies the
     /// changes anyway.
