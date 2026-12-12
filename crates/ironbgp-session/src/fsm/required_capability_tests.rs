@@ -213,7 +213,8 @@ fn rfc2918_and_rfc8654_capabilities_have_no_value() {
 fn rfc9234_4_2_strict_mode_refuses_a_missing_role_with_role_mismatch() {
     let required = [RequiredCapability::Role];
     let ours = [Capability::Role(Role::Provider)];
-    // Role 7 is unassigned (§4.1, Table 1), so it is not a Role.
+    // Role 7 is unassigned (§4.1, Table 1): a Role Capability, but one that
+    // corresponds to nothing in Table 2, so it is refused the same way.
     let unassigned = Capability::Unknown {
         code: 9,
         value: vec![7],

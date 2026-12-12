@@ -37,11 +37,11 @@ impl Role {
         self as u8
     }
 
-    /// Parses a BGP Role capability value byte. Values 5-255 are reserved/
-    /// unassigned and return `None` — callers should treat an unrecognized
-    /// role the same as a capability that wasn't sent at all (RFC 9234
-    /// defines no behavior for future role values, and guessing at one
-    /// would be worse than ignoring it).
+    /// Parses a BGP Role capability value byte. Values 5-255 are unassigned
+    /// (RFC 9234 §4.1, Table 1) and return `None`. A received Role Capability
+    /// with such a value is still a Role Capability: it corresponds to no
+    /// local Role in Table 2, so a speaker that advertises a Role must refuse
+    /// it with Role Mismatch (§4.2). It is not the same as no capability.
     #[must_use]
     pub fn from_wire_value(v: u8) -> Option<Self> {
         match v {

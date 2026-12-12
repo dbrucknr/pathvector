@@ -161,11 +161,11 @@ fn decode_capability(code: u8, cur: &mut Cursor<'_>) -> Result<Capability, Codec
         }
         // Route Refresh (RFC 2918): no value
         2 => Ok(Capability::RouteRefresh),
-        // BGP Role (RFC 9234 §4): single role-value byte. An unrecognized
-        // value (5-255, reserved/unassigned) decodes as Unknown rather than
-        // erroring — the RFC defines no meaning for future role values, and
-        // treating the capability as absent (Unknown is never matched by
-        // role-pair validation) is safer than guessing at one.
+        // BGP Role (RFC 9234 §4.1): single role-value byte. An unassigned
+        // value (5-255) is not an error here: it decodes as Unknown, keeping
+        // the byte, and is still a received Role Capability.
+        // `Capability::received_role_value` reads both forms, and
+        // `validate_open` refuses a value outside Table 2 (RFC 9234 §4.2).
         9 => {
             if cur.remaining() < 1 {
                 return Err(CodecError::InvalidCapability { code });
@@ -332,6 +332,25 @@ impl Capability {
             Self::GracefulRestart { .. } => 64,
             Self::Role(_) => 9,
             Self::Unknown { code, .. } => *code,
+        }
+    }
+
+    /// The value byte of a received BGP Role Capability (code 9), assigned or
+    /// not; `None` for any other capability.
+    ///
+    /// RFC 9234 §4.1 assigns values 0-4 and leaves 5-255 unassigned. The
+    /// decoder keeps an unassigned value as [`Self::Unknown`] with code 9, but
+    /// it is still a Role Capability the peer sent: RFC 9234 §4.2 compares
+    /// every one received, and a value outside Table 2 cannot correspond.
+    #[must_use]
+    pub fn received_role_value(&self) -> Option<u8> {
+        match self {
+            Self::Role(role) => Some(role.as_wire_value()),
+            Self::Unknown { code: 9, value } => match value.as_slice() {
+                [byte] => Some(*byte),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
