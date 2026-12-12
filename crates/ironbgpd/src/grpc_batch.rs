@@ -55,6 +55,13 @@ pub(crate) struct Holds {
     /// for the lock again. Lets a test put other changes between two holds.
     #[cfg(test)]
     pub(crate) between: Option<tokio::sync::mpsc::Sender<Between>>,
+    /// Test only: told, with the end of the run, once a hold's originations
+    /// are written and flushed and before the batch asks for the state lock
+    /// ([`apply_journalled`] with [`Write::Before`]). The batch waits for room
+    /// in the channel. Lets a test observe that a run is on disk and not yet
+    /// applied.
+    #[cfg(test)]
+    pub(crate) written: Option<tokio::sync::mpsc::Sender<usize>>,
 }
 
 impl Holds {
@@ -65,6 +72,8 @@ impl Holds {
             lifecycle,
             #[cfg(test)]
             between: None,
+            #[cfg(test)]
+            written: None,
         }
     }
 }
@@ -78,6 +87,8 @@ impl Default for Holds {
             lifecycle: Lifecycle::default(),
             #[cfg(test)]
             between: None,
+            #[cfg(test)]
+            written: None,
         }
     }
 }
@@ -382,6 +393,10 @@ pub(crate) async fn apply_journalled(
                     journal.persist(records(start..end)).await;
                 } else if start == 0 {
                     journal.persist(records(0..total)).await;
+                }
+                #[cfg(test)]
+                if let Some(written) = &holds.written {
+                    let _ = written.send(end).await;
                 }
                 Some(end)
             }

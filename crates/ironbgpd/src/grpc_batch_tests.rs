@@ -701,6 +701,7 @@ async fn a_shutdown_part_way_stops_the_batch_and_says_how_much_was_applied() {
                 limits: limits(3),
                 lifecycle: lifecycle.clone(),
                 between: Some(between),
+                written: None,
             },
         );
         let routes: Vec<_> = (0..20).map(entry).collect();
@@ -1684,6 +1685,7 @@ async fn with_a_store_a_batch_stopped_by_a_shutdown_leaves_the_store_the_rib() {
                 limits: limits(3),
                 lifecycle: lifecycle.clone(),
                 between: Some(between),
+                written: None,
             },
         );
         let routes_ = routes.clone();
@@ -1733,28 +1735,43 @@ async fn with_a_store_a_batch_stopped_by_a_shutdown_leaves_the_store_the_rib() {
 /// routes the RIB does not, which ADR-073 allows, never the reverse. The
 /// next changes to those prefixes are written in order after them, and the
 /// store is the RIB again.
+///
+/// The cut is made at an observed point (TESTING_LESSONS entry 7): the batch
+/// says, through `Holds::written`, that its first run is written and flushed
+/// and that it is about to ask for the state lock, which the test holds. Its
+/// write has returned by then, so no append is under way when the test reads
+/// the file. The timeout is a liveness guard only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_a_store_a_batch_cut_off_after_writing_leaves_the_store_a_superset() {
     let dir = tempfile::tempdir().unwrap();
     let (path, store) = new_store(&dir);
     let state = state();
+    let (written, mut wrote) = mpsc::channel(1);
     let batched = stored(
         &state,
         &store,
         batch::Holds {
             limits: limits(2),
+            written: Some(written),
             ..batch::Holds::default()
         },
     );
     let routes: Vec<_> = (0..4).map(|i| route(i, 1)).collect();
     let held = state.write().await;
-    let call = batched.originate_routes(Request::new(OriginateRoutesRequest { routes }));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), call)
-            .await
-            .is_err(),
-        "the batch should wait for the state lock"
-    );
+    let mut call =
+        Box::pin(batched.originate_routes(Request::new(OriginateRoutesRequest { routes })));
+    let end = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            end = wrote.recv() => end.expect("the batch reports its first run written"),
+            result = &mut call => panic!("the batch ended with the state lock held: {result:?}"),
+        }
+    })
+    .await
+    .expect("liveness: the batch wrote its first run");
+    assert_eq!(end, 2, "the first run is the first hold's two entries");
+    // The caller goes away here, before the batch has the state lock.
+    drop(call);
     drop(held);
     let rib = rib_routes(&state).await;
     assert!(rib.is_empty(), "nothing was applied");
