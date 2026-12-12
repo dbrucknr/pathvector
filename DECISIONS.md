@@ -2144,7 +2144,10 @@ the one or few next hops the controller uses.
      it changes, even though selection's result cannot change with it.
 2. **Index.** The Loc-RIB keeps, per next hop, the set of prefixes with a candidate
    through it, maintained where candidates are inserted, replaced and removed, and the
-   token of each next hop as of the last re-resolution.
+   token of each next hop as of the last re-resolution. A prefix is in a next hop's set
+   exactly while one of its candidates uses it, so an insert through a next hop another
+   candidate of the prefix already uses leaves the set alone (#522: inserting it anyway
+   cost about 10 % of the daemon's CPU taking in eight full tables).
 3. **Re-resolution.** On a kernel change, `reresolve` reads one token per distinct next
    hop and queues the dependents of every next hop whose token changed. It evaluates
    nothing. A next hop that changes again while its dependents are being walked starts
