@@ -50,7 +50,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
-use ironbgp_types::{AfiSafi, PeerType, ReservedAsZero, SpeakerAsn};
+use ironbgp_types::{AfiSafi, PeerType, ReservedAsZero, Role, SpeakerAsn};
 
 mod idle_hold;
 #[cfg(test)]
@@ -61,6 +61,8 @@ mod recovery;
 mod required_capability;
 #[cfg(test)]
 mod required_capability_tests;
+#[cfg(test)]
+mod role_correctness_tests;
 mod route_refresh;
 mod send_hold;
 
@@ -1506,10 +1508,12 @@ impl Fsm {
             ));
         }
 
-        // RFC 9234 §5.1: if both sides advertise a BGP Role, the pair must be
-        // complementary (Provider↔Customer, RouteServer↔RsClient, Peer↔Peer).
-        // Per the RFC's own non-strict default, a side that doesn't advertise
-        // Role at all is *not* a mismatch — only an incompatible pair is.
+        // RFC 9234 §4.2: "If the BGP Role Capability is advertised, and one
+        // is also received from the peer, the Roles MUST correspond to the
+        // relationships in Table 2. If the Roles do not correspond, the BGP
+        // speaker MUST reject the connection using the Role Mismatch
+        // Notification." Under the non-strict default, a side that advertises
+        // no Role is not a mismatch; only a pair outside Table 2 is.
         let local_role = self.config.capabilities.iter().find_map(|c| match c {
             Capability::Role(r) => Some(*r),
             _ => None,
@@ -1519,24 +1523,21 @@ impl Fsm {
         // speaker considers them to be a single BGP Role Capability and
         // proceeds [RFC5492]. If multiple BGP Role Capabilities are received
         // and not all of them have the same value, then the BGP speaker MUST
-        // reject the connection using the Role Mismatch Notification." This
-        // check is independent of local_role's compatibility with any one of
-        // the peer's values — a differing pair is itself grounds for
-        // rejection, before the Provider/Customer-style compatibility check
-        // below ever runs.
-        let mut peer_roles = peer.capabilities.iter().filter_map(|c| match c {
-            Capability::Role(r) => Some(*r),
-            _ => None,
-        });
-        let peer_role = match peer_roles.next() {
+        // reject the connection using the Role Mismatch Notification."
+        //
+        // Every code-9 capability counts, including one whose value is
+        // unassigned (5-255): it is still a BGP Role Capability. The rule
+        // compares values, so it applies whether or not we advertise a Role,
+        // and before the Table 2 check below.
+        let received: Vec<u8> = peer
+            .capabilities
+            .iter()
+            .filter_map(Capability::received_role_value)
+            .collect();
+        let peer_role = match received.split_first() {
             None => None,
-            Some(first) if peer_roles.all(|r| r == first) => Some(first),
-            Some(_) => {
-                return Err((
-                    NotificationError::OpenMessage(OpenMsgError::RoleMismatch),
-                    vec![],
-                ));
-            }
+            Some((&first, rest)) if rest.iter().all(|&r| r == first) => Some(first),
+            Some(_) => return Err(role_mismatch("conflicting", local_role, &received)),
         };
         // RFC 9234 §4.2, strict mode: "the connection is rejected using the
         // Role Mismatch Notification" if no Role is received.
@@ -1546,18 +1547,18 @@ impl Fsm {
                 .required_capabilities
                 .contains(&RequiredCapability::Role)
         {
-            return Err((
-                NotificationError::OpenMessage(OpenMsgError::RoleMismatch),
-                vec![],
-            ));
+            return Err(role_mismatch("missing", local_role, &received));
         }
-        if let (Some(local), Some(peer_role)) = (local_role, peer_role)
-            && !local.is_compatible_with(peer_role)
-        {
-            return Err((
-                NotificationError::OpenMessage(OpenMsgError::RoleMismatch),
-                vec![],
-            ));
+        // Table 2 lists only assigned Roles, so an unassigned received value
+        // corresponds to none of ours.
+        if let (Some(local), Some(peer_value)) = (local_role, peer_role) {
+            match Role::from_wire_value(peer_value) {
+                None => return Err(role_mismatch("unassigned", local_role, &received)),
+                Some(peer) if !local.is_compatible_with(peer) => {
+                    return Err(role_mismatch("pair", local_role, &received));
+                }
+                Some(_) => {}
+            }
         }
 
         // If either side proposes 0, the result is 0 (timer disabled).
@@ -1594,6 +1595,30 @@ impl Fsm {
 }
 
 // ── Free helpers ──────────────────────────────────────────────────────────────
+
+/// The Role Mismatch refusal (RFC 9234 §4.2, code 2 subcode 11), logged with
+/// why: `reason` is `conflicting` (received values differ), `missing` (strict
+/// mode, none received), `unassigned` (a value outside Table 1) or `pair` (a
+/// pair outside Table 2). The line is in the session's span, which names the
+/// peer; a refused peer is retried only after the Idle hold time, which backs
+/// off, so the line repeats at most once per attempt.
+fn role_mismatch(
+    reason: &'static str,
+    local: Option<Role>,
+    received: &[u8],
+) -> (NotificationError, Vec<u8>) {
+    tracing::warn!(
+        target: crate::transport::SESSION_LOG_TARGET,
+        reason,
+        local_role = local.map(Role::as_wire_value),
+        received_roles = ?received,
+        "BGP Role Mismatch: refusing the peer's OPEN (RFC 9234 section 4.2)"
+    );
+    (
+        NotificationError::OpenMessage(OpenMsgError::RoleMismatch),
+        vec![],
+    )
+}
 
 /// Whether the session starts again by itself after rejecting the peer's OPEN
 /// with `error`.

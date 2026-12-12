@@ -294,6 +294,7 @@ One task runs each session, and it waits in exactly one place. Writing, emitting
 | `ironbgp_session_event_send_blocked_seconds{peer}` | How long events waited for the consumer; one sample per blocked episode. |
 | `ironbgp_session_keepalive_lateness_seconds{peer}` | How far past due the keepalive timer was serviced. |
 | `ironbgp_session_send_hold_expired_total{peer}` | Sessions closed by the `SendHoldTimer`. |
+| `ironbgp_session_open_refused_total{peer, reason}` | Peer OPENs this side refused with an OPEN Message Error, on the session's connection or a collision candidate's. `reason`: `unsupported_version_number`, `bad_peer_as`, `bad_bgp_identifier`, `unsupported_optional_parameter`, `unacceptable_hold_time`, `unsupported_capability`, `role_mismatch` (RFC 9234 §4.2), `other`. For `role_mismatch`, a WARN line `BGP Role Mismatch` gives the reason (`conflicting`, `missing`, `unassigned`, `pair`) and the values. |
 | `ironbgp_session_event_backlog_resets_total{peer}` | Sessions reset because their events were not consumed. |
 | `ironbgp_session_close_drain_expired_total{peer}` | Retired sessions whose peer had not ended the connection by the close deadline (or, at a daemon stop, by the held deadline): NOTIFICATION delivery not confirmed; what the peer sends after the close has the connection reset (ADR-058, ADR-075). |
 
