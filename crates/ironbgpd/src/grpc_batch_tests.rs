@@ -1817,9 +1817,9 @@ fn the_next_run_follows_the_time_limit() {
 /// is also counted in `ironbgpd_single_change_waited_past_one_hold_total` and
 /// logged at WARN with the number of holds. Driven directly: the test holds
 /// the journal as a batch would, queues a single change behind it (observed:
-/// its first poll is pending), and finishes two batch holds before letting
-/// it go. A change that got the journal at once records its wait and nothing
-/// else.
+/// its first poll is pending), and finishes batch holds before letting it
+/// go. A change that got the journal at once, and one behind one hold of each
+/// of two batches, record their wait and nothing else.
 #[test]
 fn a_single_change_that_waited_past_one_batch_hold_is_counted_and_logged() {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
@@ -1843,14 +1843,28 @@ fn a_single_change_that_waited_past_one_batch_hold_is_counted_and_logged() {
                     .originate_route(Request::new(route(0, 1)))
                     .await
                     .unwrap();
+                // Two batches under way (Codex review of #536): each takes
+                // one turn ahead of a queued change. One hold of each is
+                // within the bound, and is not counted.
+                let (a, b) = (store.batch_turns(), store.batch_turns());
+                let journal = store.journal().await;
+                let mut single = std::pin::pin!(plain.originate_route(Request::new(route(1, 1))));
+                let first = std::future::poll_fn(|cx| Poll::Ready(single.as_mut().poll(cx))).await;
+                assert!(first.is_pending(), "precondition: queued for the journal");
+                a.hold_applied();
+                b.hold_applied();
+                drop(journal);
+                single.await.unwrap();
+                // Two holds of one batch are past the bound.
                 let journal = store.journal().await;
                 let mut single = std::pin::pin!(plain.withdraw_originated_route(Request::new(
                     WithdrawOriginatedRouteRequest { prefix: prefix(0) }
                 )));
                 let first = std::future::poll_fn(|cx| Poll::Ready(single.as_mut().poll(cx))).await;
                 assert!(first.is_pending(), "precondition: queued for the journal");
-                journal.batch_hold_applied();
-                journal.batch_hold_applied();
+                a.hold_applied();
+                a.hold_applied();
+                b.hold_applied();
                 drop(journal);
                 single.await.unwrap();
             });
@@ -1867,9 +1881,9 @@ fn a_single_change_that_waited_past_one_batch_hold_is_counted_and_logged() {
             })
             .map(|(_, _, _, v)| v)
     };
-    for kind in ["grpc_originate", "grpc_withdraw"] {
+    for (kind, n) in [("grpc_originate", 2), ("grpc_withdraw", 1)] {
         match find("ironbgpd_originated_store_journal_wait_seconds", kind) {
-            Some(DebugValue::Histogram(v)) => assert_eq!(v.len(), 1, "{kind}"),
+            Some(DebugValue::Histogram(v)) => assert_eq!(v.len(), n, "{kind}"),
             other => panic!("{kind}: {other:?}"),
         }
     }
@@ -1879,7 +1893,8 @@ fn a_single_change_that_waited_past_one_batch_hold_is_counted_and_logged() {
             "grpc_originate"
         )
         .is_none(),
-        "the change that got the journal at once is not counted"
+        "neither the change that got the journal at once nor the one behind one hold of each \
+         of two batches is counted"
     );
     assert!(matches!(
         find(

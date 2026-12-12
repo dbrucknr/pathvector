@@ -361,6 +361,7 @@ pub(crate) async fn apply_journalled(
     let whole = crate::daemon::mutants::active(crate::daemon::mutants::Mutant::BatchWrittenWhole);
     #[cfg(not(test))]
     let whole = false;
+    let turns = store.batch_turns();
     let limits = holds.limits;
     let mut run = FIRST_RUN.min(limits.prefixes).max(1);
     let mut applied = 0;
@@ -414,7 +415,7 @@ pub(crate) async fn apply_journalled(
             }
         }
         drop(guard);
-        journal.batch_hold_applied();
+        turns.hold_applied();
         if write == Write::After && !whole {
             journal.persist(records(start..applied)).await;
         } else if write == Write::After && applied == total {

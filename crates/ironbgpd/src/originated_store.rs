@@ -655,10 +655,10 @@ pub(crate) struct OriginatedStore {
     writer: Arc<Mutex<Slot>>,
     disk: Arc<dyn Disk>,
     on_failure: OnFailure,
-    /// Holds of the state lock a batch has finished under the journal
-    /// ([`Journal::batch_hold_applied`]). A single change reads it when it
-    /// joins the journal's queue and when it is granted the journal.
-    batch_holds: Arc<AtomicU64>,
+    /// Each batch under way: the holds of the state lock it has finished under
+    /// the journal ([`BatchTurns`]). A single change reads every one when it
+    /// joins the journal's queue, and again when it is granted the journal.
+    batches: Arc<std::sync::Mutex<Vec<std::sync::Weak<AtomicU64>>>>,
     /// Test only: what each [`journal_for_single`](Self::journal_for_single)
     /// waited, in the order granted.
     #[cfg(test)]
@@ -668,10 +668,13 @@ pub(crate) struct OriginatedStore {
 /// What a single change waited for the journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Waited {
-    /// Holds of the state lock that batches finished under the journal after
-    /// the change joined the journal's queue and before it was granted. The
-    /// journal is first in, first out and a batch holds it for one hold at a
-    /// time, so at most 1 (ADR-064).
+    /// The most holds of the state lock that any one batch finished under the
+    /// journal after the change joined the journal's queue and before it was
+    /// granted. The journal is first in, first out and a batch holds it for
+    /// one hold at a time, so at most 1 (ADR-064), however many batches are
+    /// under way: each batch whose turn was ahead of the change in the queue
+    /// takes one turn before it. A batch begun after the change queued is
+    /// behind it.
     pub(crate) batch_holds: u64,
     /// From asking for the journal to holding it.
     pub(crate) time: Duration,
@@ -775,7 +778,7 @@ impl OriginatedStore {
             writer: Arc::new(Mutex::new(Slot::Ready(writer))),
             disk,
             on_failure,
-            batch_holds: Arc::new(AtomicU64::new(0)),
+            batches: Arc::default(),
             #[cfg(test)]
             single_waits: Arc::default(),
         });
@@ -810,10 +813,24 @@ impl OriginatedStore {
                 {
                     queued_at = Some(crate::lock_timing::trace::sequence());
                 }
-                let queued = self.batch_holds.load(Ordering::SeqCst);
+                let queued: Vec<(Arc<AtomicU64>, u64)> = self
+                    .batches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                    .map(|turns| {
+                        let at = turns.load(Ordering::SeqCst);
+                        (turns, at)
+                    })
+                    .collect();
                 let writer = lock.await;
-                let granted = self.batch_holds.load(Ordering::SeqCst);
-                (writer, granted - queued)
+                let most = queued
+                    .iter()
+                    .map(|(turns, at)| turns.load(Ordering::SeqCst) - at)
+                    .max()
+                    .unwrap_or(0);
+                (writer, most)
             }
         };
         let waited = Waited {
@@ -1009,13 +1026,33 @@ impl OriginatedStore {
     }
 }
 
-impl Journal<'_> {
-    /// A batch finished one hold of the state lock under this journal. Counted
-    /// for [`OriginatedStore::journal_for_single`].
-    pub(crate) fn batch_hold_applied(&self) {
-        self.store.batch_holds.fetch_add(1, Ordering::SeqCst);
-    }
+/// One batch's count of the holds it finished under the journal, for
+/// [`OriginatedStore::journal_for_single`]. Registered with the store while
+/// it lives.
+pub(crate) struct BatchTurns(Arc<AtomicU64>);
 
+impl BatchTurns {
+    /// The batch finished one hold of the state lock under the journal.
+    pub(crate) fn hold_applied(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl OriginatedStore {
+    /// Registers a batch about to be applied (see [`BatchTurns`]).
+    pub(crate) fn batch_turns(&self) -> BatchTurns {
+        let turns = Arc::new(AtomicU64::new(0));
+        let mut batches = self
+            .batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        batches.retain(|b| b.strong_count() > 0);
+        batches.push(Arc::downgrade(&turns));
+        BatchTurns(turns)
+    }
+}
+
+impl Journal<'_> {
     /// Writes `changes` and flushes them. On failure the store is invalidated
     /// and off for the rest of the process, and the caller applies the
     /// changes anyway.
