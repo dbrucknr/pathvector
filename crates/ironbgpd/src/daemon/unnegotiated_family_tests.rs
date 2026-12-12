@@ -614,6 +614,14 @@ fn mp_unreach_ipv4_then_minimum_length_update() -> [(bool, bool, bool); 2] {
             .on_route_update(A, classic_announce(V4_PREFIX))
             .is_none()
     );
+    // Held stale and awaiting End-of-RIB, as after a GR re-establishment:
+    // End-of-RIB removes a listed route only while it is marked stale
+    // (RFC 4724 §4.2).
+    state
+        .adj_ribs_in
+        .get_mut(&A)
+        .expect("A's Adj-RIB-In")
+        .mark_all_stale();
     state.gr.stale_nlri.insert(A, HashSet::from([v4_nlri()]));
     assert!(state.selection_deferral.v4_deferred(), "precondition");
 

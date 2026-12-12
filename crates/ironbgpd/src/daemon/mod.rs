@@ -220,6 +220,9 @@ mod max_prefix_hard_reset_tests;
 // Issue #216: the RFC 8538 stale timer.
 #[cfg(test)]
 mod gr_stale_timer_tests;
+// A stale route refreshed in MP_REACH_NLRI survives End-of-RIB (RFC 4724 §4.2).
+#[cfg(test)]
+mod gr_mp_refresh_tests;
 // Re-establishment frees the replaced Adj-RIBs-Out off the state lock.
 #[cfg(test)]
 mod retire_on_establish_tests;
