@@ -1,7 +1,7 @@
 // daemon/peer.rs — Peer lifecycle: add, remove, establish, terminate; session listener and command processor.
 use super::gr_local::SessionHistory;
 use super::gr_rules::{PeerGracefulRestart, StaleRoutes, stale_routes_on_reestablishment};
-use super::peering::{import_policy_pair, retire_off_lock};
+use super::peering::{base_export_policy, import_policy_pair, retire_off_lock};
 use super::replay;
 use super::startup_gate::ReplayOutcome;
 #[allow(clippy::wildcard_imports)]
@@ -19,7 +19,6 @@ impl DaemonState {
         }
 
         let local_as = self.rib.local_as;
-        let is_ebgp = peer.remote_as != local_as;
         let confed_member = peer.confederation_member && self.rib.confederation_id.is_some();
         let pt = config_peer_type(local_as, peer.remote_as, confed_member);
         let peer_id = PeerId::from(peer.address);
@@ -35,15 +34,11 @@ impl DaemonState {
         self.adj_ribs_out_v6.insert(peer.address, adj_out_v6);
         self.peer_config_types.insert(peer.address, pt);
 
-        let mut export_policy = Policy::new(resolve_export_default(peer.export_default, is_ebgp));
-        // No separate `export_default_v6` knob — see the matching comment in
-        // `DaemonState::new`.
-        let mut export_policy_v6 =
-            Policy::new(resolve_export_default(peer.export_default, is_ebgp));
-        let resolved_role: Option<Role> = effective_role(peer, local_as).inspect(|&role| {
-            install_otc_export_term(&mut export_policy, role, Asn::new(local_as));
-            install_otc_export_term(&mut export_policy_v6, role, Asn::new(local_as));
-        });
+        let resolved_role: Option<Role> = effective_role(peer, local_as);
+        let confederation_id = self.rib.confederation_id;
+        let export_policy = base_export_policy(peer, pt, local_as, confederation_id, resolved_role);
+        let export_policy_v6 =
+            base_export_policy(peer, pt, local_as, confederation_id, resolved_role);
         self.blackhole_sessions
             .insert(peer.address, peer_blackhole(peer, resolved_role));
         self.set_stale_route_time(peer.address, peer.stale_route_time);

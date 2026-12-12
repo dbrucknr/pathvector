@@ -14,6 +14,7 @@ mod metrics;
 mod metrics_endpoint;
 mod originated_next_hop;
 mod originated_store;
+mod otc_drops;
 mod outbound;
 mod owner_only_file;
 mod persistence;

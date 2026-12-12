@@ -41,7 +41,8 @@ fn unmet<A: ironbgp_types::IpAddress>(
         // Policy keeps the route from this peer altogether, or it carries the
         // requirement and is sent as it is: nothing differs from what was
         // required.
-        Export::NotSent(NotSent::Policy | NotSent::NoNextHop) | Export::Send(_) => return None,
+        Export::NotSent(NotSent::Policy | NotSent::NoNextHop | NotSent::OtcMemberAs { .. })
+        | Export::Send(_) => return None,
         Export::NotSent(NotSent::PeersOwnAddress) => Unmet::IsPeersAddress,
         Export::NotSent(NotSent::NextHopRequired { instead }) => Unmet::SentInstead(*instead),
     };

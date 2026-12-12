@@ -549,8 +549,8 @@ enforces role-pair compatibility at session-establishment time.
 `RequiredCapability::Role` is configured, sending Role Mismatch to a peer without a
 Role (`rfc9234_4_2_strict_mode_refuses_a_missing_role_with_role_mismatch`).
 ironbgpd has no setting for it; see `TODO.md`.
-AS-confederation-aware OTC — the RFC itself says NOT RECOMMENDED, matching this
-project's existing confederation scope boundary.
+OTC in a confederation (RFC 9234 §5: the Confederation Identifier on egress from it)
+is applied by ironbgpd; see its `RFC.md`.
 
 ---
 

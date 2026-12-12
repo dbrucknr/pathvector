@@ -536,11 +536,15 @@ fn a_is_customer(state: &mut DaemonState) {
         state.import_policies.get_mut(&ip).unwrap(),
         Role::Provider,
         Asn::new(AS_A),
+        ip,
+        "ipv4",
     );
     install_otc_import_term(
         state.import_policies_v6.get_mut(&ip).unwrap(),
         Role::Provider,
         Asn::new(AS_A),
+        ip,
+        "ipv6",
     );
 }
 
