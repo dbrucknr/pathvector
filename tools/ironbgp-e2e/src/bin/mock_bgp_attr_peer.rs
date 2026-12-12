@@ -138,6 +138,29 @@ async fn do_handshake(stream: TcpStream) -> Framed<TcpStream, BgpCodec> {
     framed
 }
 
+/// The next message from ironbgpd, sending a KEEPALIVE every 3 s (a third of
+/// the hold time this mock advertises, RFC 4271 §4.4) while it waits, so a
+/// slow route never lets ironbgpd's hold timer expire this session. A
+/// KEEPALIVE that cannot be sent ends the wait as a closed connection.
+async fn next_keeping_alive(
+    framed: &mut Framed<TcpStream, BgpCodec>,
+) -> Option<Result<BgpMessage, <BgpCodec as tokio_util::codec::Decoder>::Error>> {
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(3),
+        Duration::from_secs(3),
+    );
+    loop {
+        tokio::select! {
+            message = framed.next() => return message,
+            _ = tick.tick() => {
+                if framed.send(BgpMessage::Keepalive).await.is_err() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 async fn hold_forever(mut framed: Framed<TcpStream, BgpCodec>) {
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -256,7 +279,7 @@ async fn observer(stream: TcpStream) {
     let mut framed = do_handshake(stream).await;
 
     loop {
-        match framed.next().await {
+        match next_keeping_alive(&mut framed).await {
             Some(Ok(BgpMessage::Update(update))) => {
                 if !update
                     .announced
@@ -396,7 +419,7 @@ async fn unimplemented_family_observer(stream: TcpStream) {
     let mut mixed = false;
     let mut later = false;
     while !(mixed && later) {
-        match framed.next().await {
+        match next_keeping_alive(&mut framed).await {
             Some(Ok(BgpMessage::Update(update))) => {
                 for nlri in &update.announced {
                     let text = nlri.to_string();
