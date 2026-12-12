@@ -1393,14 +1393,37 @@ impl OriginationServiceImpl {
         }
     }
 
-    /// The right to write to the store, if there is one: held from before
-    /// the changes are written until after they are applied, so that the
-    /// store has them in the order the RIB does (ADR-073).
-    async fn journal(&self) -> Option<Journal<'_>> {
-        match &self.store {
-            Some(store) => Some(store.journal().await),
-            None => None,
+    /// The right to write to the store, if there is one, for a single
+    /// change (`kind`: `grpc_originate` or `grpc_withdraw`): held from before
+    /// the change is written until after it is applied, so that the store has
+    /// it in the order the RIB does (ADR-073).
+    ///
+    /// A batch holds the journal for one hold of the state lock at a time
+    /// (`batch::apply_journalled`), so the change waits for at most one hold
+    /// of a batch (ADR-064). The wait is recorded in
+    /// `ironbgpd_originated_store_journal_wait_seconds{kind}`; a wait through more
+    /// than one batch hold, which the design rules out, is counted in
+    /// `ironbgpd_single_change_waited_past_one_hold_total{kind}` and logged.
+    async fn journal_for_single(&self, kind: &'static str) -> Option<Journal<'_>> {
+        let store = self.store.as_ref()?;
+        let (journal, waited) = store.journal_for_single().await;
+        metrics::histogram!("ironbgpd_originated_store_journal_wait_seconds", "kind" => kind)
+            .record(waited.time.as_secs_f64());
+        if waited.batch_holds > 1 {
+            metrics::counter!(
+                "ironbgpd_single_change_waited_past_one_hold_total",
+                "kind" => kind
+            )
+            .increment(1);
+            tracing::warn!(
+                kind,
+                batch_holds = waited.batch_holds,
+                waited_ms = waited.time.as_secs_f64() * 1e3,
+                "a single change waited for the originated-route store through more than one \
+                 hold of a batch; it should wait for at most one (ADR-064)"
+            );
         }
+        Some(journal)
     }
 }
 
@@ -1429,6 +1452,44 @@ fn originations(
         );
     }
     changes
+}
+
+/// The store's records for originating the batch's `v4` and `v6`, in request
+/// `order`, and where each entry's record ends: the records of entries `a..b`
+/// are the bytes from the end of `a - 1` (0 for the first) to the end of
+/// `b - 1`.
+fn originations_in_order(
+    v4: &[ironbgp_rib::Route<Ipv4Addr>],
+    v6: &[ironbgp_rib::Route<Ipv6Addr>],
+    order: &[Family],
+) -> (Changes, Vec<usize>) {
+    use prost::Message as _;
+    let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
+    let mut changes = Changes::default();
+    let mut ends = Vec::with_capacity(order.len());
+    let (mut v4, mut v6) = (v4.iter(), v6.iter());
+    for family in order {
+        match family {
+            Family::V4 => {
+                let route = v4.next().expect("one v4 route per v4 entry");
+                let nlri = route.nlri.masked();
+                changes.originate(
+                    StoreKey::v4(nlri),
+                    &route_to_proto(local, nlri, route).encode_to_vec(),
+                );
+            }
+            Family::V6 => {
+                let route = v6.next().expect("one v6 route per v6 entry");
+                let nlri = route.nlri.masked();
+                changes.originate(
+                    StoreKey::v6(nlri),
+                    &route_v6_to_proto(local, nlri, route).encode_to_vec(),
+                );
+            }
+        }
+        ends.push(changes.len());
+    }
+    (changes, ends)
 }
 
 /// The store's records for withdrawing `v4` and `v6`.
@@ -1884,7 +1945,7 @@ impl OriginationServiceImpl {
         // With a store, the request is judged once before it is written, so
         // that a refusal writes nothing, and again under the lock that
         // applies it (ADR-073).
-        let mut journal = self.journal().await;
+        let mut journal = self.journal_for_single("grpc_originate").await;
         let log_route = crate::route_log::lines_enabled();
         let (advertised_next_hops, logged) = if is_ipv6_prefix(&req.prefix) {
             let route = parse_originate_request_v6(req)?;
@@ -1966,12 +2027,12 @@ impl OriginationServiceImpl {
             }
             refuse_conflicting_duplicates(&v4, &order, Family::V4)?;
             refuse_conflicting_duplicates(&v6, &order, Family::V6)?;
-            // The families never share a prefix, so the store's order
-            // within each is the one that matters (ADR-073).
+            // In request order, with where each entry's record ends, so that
+            // each hold writes exactly the entries it applies (ADR-073).
             let changes = if keep {
-                originations(&v4, &v6)
+                originations_in_order(&v4, &v6, &order)
             } else {
-                Changes::default()
+                (Changes::default(), Vec::new())
             };
             // Copied only when the per-route lines are on (ADR-080).
             let logged = log_routes.then(|| {
@@ -1986,22 +2047,29 @@ impl OriginationServiceImpl {
         // All or nothing: one entry that cannot be honoured originates none,
         // and every entry is judged before any is applied.
         refuse_unmet_in_holds(&self.state, self.holds.limits, &v4, &v6).await?;
-        // Written and flushed before any of it is applied, and held until
-        // all of it is (ADR-073).
-        let mut journal = self.journal().await;
-        if let Some(journal) = journal.as_mut() {
-            journal.persist(changes).await;
-        }
         // In request order, in bounded holds (ADR-064): a single change waits
-        // for one hold of the batch, not for the batch.
+        // for one hold of the batch, not for the batch. With a store, each
+        // hold's entries are written and flushed before that hold applies
+        // them, under the journal held for that hold only (ADR-073).
         let total = order.len();
         let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
         let mut next = 0;
-        batch::apply_in_holds(
+        let (changes, ends) = changes;
+        batch::apply_journalled(
             &self.state,
             "grpc_originate_batch",
             &self.holds,
             total,
+            self.store.as_ref(),
+            batch::Write::Before,
+            |run| {
+                let from = if run.start == 0 {
+                    0
+                } else {
+                    ends[run.start - 1]
+                };
+                changes.part(from..ends[run.end - 1])
+            },
             |state, n| {
                 let run = &order[next..next + n];
                 next += n;
@@ -2020,7 +2088,6 @@ impl OriginationServiceImpl {
         )
         .await
         .map_err(|stopped| stopped.status(total))?;
-        drop(journal);
         // Written once all of it is applied, off the async workers: at the
         // largest batch, many seconds of formatting and writing (ADR-080).
         if let Some((v4, v6)) = logged {
@@ -2056,7 +2123,7 @@ impl OriginationServiceImpl {
         // held throughout, so the store never lacks a route the RIB still
         // originates: one cut off before it is written leaves the store
         // holding the route, which is safe (ADR-073).
-        let mut journal = self.journal().await;
+        let mut journal = self.journal_for_single("grpc_withdraw").await;
         let mut state = crate::lock_timing::write_timed(&self.state, "grpc_withdraw").await;
         if let Some(nlri) = v6 {
             state.withdraw_originated_route_v6(nlri);
@@ -2105,19 +2172,35 @@ impl OriginationServiceImpl {
             Ok((v4, v6, order))
         })
         .await?;
-        // Written after all of it is applied, under the journal held
-        // throughout: a batch stopped part way, or a request cut off, leaves
-        // the store holding routes the RIB no longer has, never the reverse
-        // (ADR-073).
-        let mut journal = self.journal().await;
-        // In request order, in bounded holds, as `originate_routes`.
+        // In request order, in bounded holds, as `originate_routes`. With a
+        // store, each hold's entries are written after that hold applies
+        // them, under the journal held for that hold only: a batch stopped
+        // part way, or a request cut off, leaves the store holding routes the
+        // RIB no longer has, never the reverse (ADR-073).
         let total = order.len();
         let (mut at_v4, mut at_v6, mut next) = (0, 0, 0);
-        batch::apply_in_holds(
+        let (mut written_v4, mut written_v6) = (0, 0);
+        batch::apply_journalled(
             &self.state,
             "grpc_withdraw_batch",
             &self.holds,
             total,
+            self.store.as_ref(),
+            batch::Write::After,
+            |run| {
+                let in_v4 = order[run.clone()]
+                    .iter()
+                    .filter(|f| **f == Family::V4)
+                    .count();
+                let in_v6 = run.len() - in_v4;
+                let written = withdrawals(
+                    &v4[written_v4..written_v4 + in_v4],
+                    &v6[written_v6..written_v6 + in_v6],
+                );
+                written_v4 += in_v4;
+                written_v6 += in_v6;
+                written
+            },
             |state, n| {
                 let run = &order[next..next + n];
                 next += n;
@@ -2135,10 +2218,6 @@ impl OriginationServiceImpl {
         )
         .await
         .map_err(|stopped| stopped.status(total))?;
-        if let Some(journal) = journal.as_mut() {
-            journal.persist(withdrawals(&v4, &v6)).await;
-        }
-        drop(journal);
         if crate::route_log::lines_enabled() {
             batch::off_the_runtime_logging(move || {
                 crate::route_log::withdrawn(false, v4.iter().map(|n| n.masked()));

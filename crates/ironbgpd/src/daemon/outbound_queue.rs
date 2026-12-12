@@ -410,6 +410,8 @@ pub(crate) struct HoldBudget {
     read_at: Instant,
     /// How long the last stretch between two readings took.
     stretch: Duration,
+    /// When the hold began.
+    began: Instant,
 }
 
 impl HoldBudget {
@@ -424,7 +426,13 @@ impl HoldBudget {
             spent: limits.prefixes == 0,
             read_at: now,
             stretch: Duration::ZERO,
+            began: now,
         }
+    }
+
+    /// Time from the hold's start to the last reading of the clock.
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.read_at.saturating_duration_since(self.began)
     }
 
     /// Prefixes this hold may still handle: 0 once it is spent.
@@ -475,6 +483,7 @@ impl HoldBudget {
             spent: left / 2 == 0 || now + self.stretch >= deadline,
             read_at: now,
             stretch: self.stretch,
+            began: now,
         }
     }
 

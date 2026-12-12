@@ -108,6 +108,8 @@ The ones to graph first:
 | `ironbgpd_rpki_answer_records`, `ironbgpd_rpki_answer_records_limit` | — | the most records one RTR answer has carried since start, and the most it may (`max_answer_records`); past it an answer is refused |
 | `ironbgpd_task_failures_total` | `task` | long-lived tasks lost |
 | `ironbgpd_state_lock_hold_seconds`, `ironbgpd_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
+| `ironbgpd_originated_store_journal_wait_seconds` | `kind` | with `forwarding_state_after_crash`, how long a single `OriginateRoute` (`grpc_originate`) or `WithdrawOriginatedRoute` (`grpc_withdraw`) waited for the originated-route store's lock: at most one hold of a batch and its store write (#523) |
+| `ironbgpd_single_change_waited_past_one_hold_total` | `kind` | single changes that waited for that lock through more than one hold of a batch, which the design rules out; each is also logged at WARN. No series until one does |
 
 Not every series exists from the start:
 

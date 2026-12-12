@@ -612,3 +612,184 @@ async fn readyz_with(port: u16, code: &str) -> Option<String> {
     }
     None
 }
+
+/// What the store file says each prefix holds, by this test's own reading of
+/// the format (ADR-073, "Records"): records in file order, the last for a
+/// prefix wins, a withdrawal removes it, a mark changes nothing. A torn last
+/// record (an append the crash cut short, never flushed) is ignored, as a
+/// start cuts it off.
+fn store_prefixes(site: &Site) -> std::collections::BTreeSet<String> {
+    const HEADER_LEN: usize = 15;
+    let bytes = std::fs::read(store(site)).unwrap();
+    let mut held = std::collections::BTreeSet::new();
+    let mut at = HEADER_LEN;
+    while at + 3 <= bytes.len() {
+        let (kind, family, len) = (bytes[at], bytes[at + 1], bytes[at + 2]);
+        let addr = match family {
+            4 => 4,
+            6 => 16,
+            _ => 0,
+        };
+        let p = at + 3 + addr;
+        if p + 4 > bytes.len() {
+            break;
+        }
+        let n = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap()) as usize;
+        let end = p + 4 + n + 4;
+        if end > bytes.len() {
+            break;
+        }
+        let a = &bytes[at + 3..p];
+        let key = match family {
+            4 => format!("{}/{len}", std::net::Ipv4Addr::new(a[0], a[1], a[2], a[3])),
+            6 => format!(
+                "{}/{len}",
+                std::net::Ipv6Addr::from(<[u8; 16]>::try_from(a).unwrap())
+            ),
+            _ => String::new(),
+        };
+        match kind {
+            1 => {
+                held.insert(key);
+            }
+            2 => {
+                held.remove(&key);
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    held
+}
+
+/// #523 with ADR-073, on the real binary: a SIGKILL while a large batch is
+/// being applied in holds, and single changes are being made between its
+/// holds. "What is acknowledged survives the crash": for each prefix only the
+/// single changes touch (203.0.113.0/24's /32s, toggled one after another),
+/// the store says what the last acknowledged change said, except the one
+/// change in flight at the kill, which may have gone either way. The next
+/// start reads the store intact and claims preserved forwarding (F = 1).
+///
+/// The batch alternately originates and withdraws 10.0.0.0/32 up, 20,000
+/// routes, so that it is many holds long; the kill comes once a whole batch
+/// has been answered and 100 single changes have been, both observed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_during_a_batch_with_single_changes_keeps_every_acknowledged_change() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let mut daemon = site.start().await;
+    let mut session = replay_and_accept(&mut daemon, &peer, &[KEPT[0]]).await;
+    assert_eq!(session.initial_update().await, set(&[KEPT[0]]));
+    wait_for_confirmation(&daemon).await;
+    // Keep reading what the daemon sends, so that nothing waits on the peer.
+    let reader = tokio::spawn(async move {
+        use futures::StreamExt as _;
+        while let Some(Ok(_)) = session.reader.next().await {}
+        drop(session);
+    });
+
+    let url = format!("http://127.0.0.1:{}", daemon.grpc_port);
+    let batches = Arc::new(AtomicU64::new(0));
+    let (progress, mut seen) = tokio::sync::watch::channel((0_u64, 0_usize));
+    let batch = {
+        let mut client = ironbgp_client::IronbgpClient::connect(url.clone()).unwrap();
+        let (batches, progress) = (Arc::clone(&batches), progress.clone());
+        tokio::spawn(async move {
+            let prefixes: Vec<String> = (0..20_000_u32)
+                .map(|i| format!("{}/32", std::net::Ipv4Addr::from(0x0a00_0000 + i)))
+                .collect();
+            for round in 0_u64.. {
+                let done = if round % 2 == 0 {
+                    client
+                        .originate_routes(prefixes.iter().map(|p| route(p)).collect())
+                        .await
+                        .map(drop)
+                } else {
+                    client
+                        .withdraw_originated_routes(prefixes.clone())
+                        .await
+                        .map(drop)
+                };
+                if done.is_err() {
+                    return;
+                }
+                let n = batches.fetch_add(1, Ordering::SeqCst) + 1;
+                progress.send_modify(|p| p.0 = n);
+            }
+        })
+    };
+    // The single changes, one after another: (prefix, originated?) of each
+    // acknowledged one, and the one in flight.
+    let acked = Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+    let in_flight = Arc::new(std::sync::Mutex::new(None::<String>));
+    let singles = {
+        let mut client = ironbgp_client::IronbgpClient::connect(url).unwrap();
+        let (acked, in_flight) = (Arc::clone(&acked), Arc::clone(&in_flight));
+        tokio::spawn(async move {
+            for i in 0_usize.. {
+                let prefix = format!("203.0.113.{}/32", i % 64);
+                let originate = (i / 64) % 2 == 0;
+                *in_flight.lock().unwrap() = Some(prefix.clone());
+                let done = if originate {
+                    client.originate_route(route(&prefix)).await.map(drop)
+                } else {
+                    client.withdraw_originated_route(&prefix).await
+                };
+                if done.is_err() {
+                    return;
+                }
+                let n = {
+                    let mut acked = acked.lock().unwrap();
+                    acked.push((prefix, originate));
+                    acked.len()
+                };
+                progress.send_modify(|p| p.1 = n);
+            }
+        })
+    };
+    tokio::time::timeout(TIMEOUT * 4, seen.wait_for(|&(b, s)| b >= 1 && s >= 100))
+        .await
+        .expect("a batch and 100 single changes were answered")
+        .unwrap();
+    // The kill comes with a batch under way (they follow each other with no
+    // pause) and single changes going on.
+    daemon.kill();
+    let _ = tokio::join!(batch, singles, reader);
+
+    let held = store_prefixes(&site);
+    let in_flight = in_flight.lock().unwrap().clone();
+    let mut last = std::collections::BTreeMap::new();
+    for (prefix, originated) in acked.lock().unwrap().iter() {
+        last.insert(prefix.clone(), *originated);
+    }
+    let wrong: Vec<_> = last
+        .iter()
+        .filter(|(p, originated)| {
+            held.contains(*p) != **originated && in_flight.as_ref() != Some(*p)
+        })
+        .collect();
+    eprintln!(
+        "killed after {} batches and {} single changes; the store holds {} prefixes",
+        batches.load(Ordering::SeqCst),
+        acked.lock().unwrap().len(),
+        held.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "acknowledged single changes the store does not reflect (prefix, originated): {wrong:?}"
+    );
+    assert!(held.contains(KEPT[0]), "the replayed block is kept");
+
+    // The next start believes it.
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [true, true],
+        "the store read back intact after a crash during a batch"
+    );
+    assert!(daemon.log_text().contains("read intact"));
+}

@@ -240,13 +240,32 @@ async fn bind_peers(n: usize) -> Vec<FakePeer> {
 /// Starts a daemon with `peers`, establishes every session, and keeps reading
 /// them so that nothing the daemon sends waits on a peer.
 async fn daemon_with(peers: &[FakePeer]) -> (Site, Daemon) {
+    daemon_with_store(peers, false).await
+}
+
+/// [`daemon_with`], and with `store`, `forwarding_state_after_crash` on, with
+/// the settings validation asks for (ADR-073): every change is also written
+/// to the originated-route store. Its sessions are held until
+/// `CompleteReplay`, which is sent here with nothing originated.
+async fn daemon_with_store(peers: &[FakePeer], store: bool) -> (Site, Daemon) {
     let tables: String = peers
         .iter()
         .map(|p| p.table("export_default = \"accept\"\noriginated_next_hop_v4 = \"preserve\""))
         .collect();
     let mut site = Site::new(tables);
     site.choose_metrics_port = true;
+    if store {
+        site.graceful_restart_time = 300;
+        site.daemon_lines.push_str(
+            "replay_timeout = 60\nfib_install = false\nshutdown_mode = \"retain\"\n\
+                             forwarding_state_after_crash = true\n",
+        );
+    }
     let mut daemon = site.start().await;
+    if store {
+        let (instance, _) = daemon.originated().await;
+        daemon.client.complete_replay(&instance).await.unwrap();
+    }
     for peer in peers {
         let session = peer.accept().await;
         tokio::spawn(async move {
@@ -479,6 +498,11 @@ struct DuringBatch {
     single_waits: (u64, f64),
     /// The single changes' own holds: count and longest bucket.
     single_holds: (u64, f64),
+    /// With the store: the single changes' waits for its journal, count and
+    /// longest bucket, and how many waited through more than one batch hold
+    /// (`ironbgpd_single_change_waited_past_one_hold_total`).
+    journal_waits: (u64, f64),
+    past_one_hold: u64,
 }
 
 /// A client on its own connection.
@@ -494,11 +518,11 @@ async fn connect(port: u16) -> tonic::client::Grpc<tonic::transport::Channel> {
 /// Sends `batch` with one established peer, and, on another connection, one
 /// single change after another for as long as the batch call is outstanding.
 /// Checks that the batch and every single change were applied.
-async fn single_changes_during(batch: Batch) -> DuringBatch {
+async fn single_changes_during(batch: Batch, store: bool) -> DuringBatch {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let peers = bind_peers(1).await;
-    let (_site, mut daemon) = daemon_with(&peers).await;
+    let (_site, mut daemon) = daemon_with_store(&peers, store).await;
     let routes = batch.routes.len();
     let request = batch.encode_to_vec();
     assert!(request.len() <= DEFAULT_LIMIT);
@@ -563,6 +587,19 @@ async fn single_changes_during(batch: Batch) -> DuringBatch {
         ),
         single_waits: lock_histogram(&text, "ironbgpd_state_lock_wait_seconds", "grpc_originate"),
         single_holds: lock_histogram(&text, "ironbgpd_state_lock_hold_seconds", "grpc_originate"),
+        journal_waits: lock_histogram(
+            &text,
+            "ironbgpd_originated_store_journal_wait_seconds",
+            "grpc_originate",
+        ),
+        past_one_hold: text
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix(
+                    "ironbgpd_single_change_waited_past_one_hold_total{kind=\"grpc_originate\"} ",
+                )
+            })
+            .map_or(0, |v| v.trim().parse().unwrap()),
     }
 }
 
@@ -586,7 +623,7 @@ async fn a_single_change_does_not_wait_for_a_batch_of_the_largest_size() {
     // Just under the limit (the largest batch the daemon applies), and a
     // quarter of it.
     for size in [DEFAULT_LIMIT - 64, DEFAULT_LIMIT / 4] {
-        let run = single_changes_during(batch_of_size(size)).await;
+        let run = single_changes_during(batch_of_size(size), false).await;
         let longest = run.singles.iter().max().copied().unwrap_or_default();
         eprintln!(
             "{} routes ({size} bytes): batch {:?} in {} holds (longest <= {} s); {} single \
@@ -609,6 +646,56 @@ async fn a_single_change_does_not_wait_for_a_batch_of_the_largest_size() {
              {HOLD_ENTRIES}, so at least {at_least}",
             run.routes,
             run.batch_holds.0
+        );
+    }
+}
+
+/// #523: the same with `forwarding_state_after_crash` on, so that every
+/// change is also written to the originated-route store under its journal.
+/// The batch takes the journal one hold at a time, so no single change waits
+/// through more than one batch hold: the daemon's own count of such waits
+/// (`ironbgpd_single_change_waited_past_one_hold_total`, checked against the
+/// lock trace in `grpc_batch_tests.rs`) stays at 0, and every single change's
+/// journal wait is recorded. Before the fix every single change made during
+/// the batch waited for all of it. Latency is printed, not asserted, for the
+/// reason above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_the_store_a_single_change_does_not_wait_for_a_batch_of_the_largest_size() {
+    for size in [DEFAULT_LIMIT - 64, DEFAULT_LIMIT / 4] {
+        let run = single_changes_during(batch_of_size(size), true).await;
+        let longest = run.singles.iter().max().copied().unwrap_or_default();
+        eprintln!(
+            "store on, {} routes ({size} bytes): batch {:?} in {} holds (longest <= {} s); {} \
+             single changes during it, longest {longest:?}; their journal waits <= {} s, \
+             lock waits <= {} s; waited past one hold: {}",
+            run.routes,
+            run.batch,
+            run.batch_holds.0,
+            run.batch_holds.1,
+            run.singles.len(),
+            run.journal_waits.1,
+            run.single_waits.1,
+            run.past_one_hold,
+        );
+        let at_least = run.routes.div_ceil(HOLD_ENTRIES) as u64;
+        assert!(
+            run.batch_holds.0 >= at_least,
+            "{} routes in {} holds; at least {at_least}",
+            run.routes,
+            run.batch_holds.0
+        );
+        assert!(
+            run.singles.len() > 1,
+            "precondition: single changes were made during the batch"
+        );
+        assert_eq!(
+            run.journal_waits.0,
+            run.singles.len() as u64,
+            "every single change's journal wait is recorded"
+        );
+        assert_eq!(
+            run.past_one_hold, 0,
+            "a single change waited for the store's journal through more than one batch hold"
         );
     }
 }

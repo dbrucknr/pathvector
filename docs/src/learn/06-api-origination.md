@@ -96,6 +96,11 @@ Read `originate_routes_unbounded` top to bottom. It does, in order:
    after `HOLD_PREFIXES` (4,096) entries or `HOLD_TIME` (2 ms), both in
    [`crates/ironbgpd/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/outbound_queue.rs),
    so a single urgent block sent meanwhile waits for one hold, not the batch.
+   With `forwarding_state_after_crash` on, each hold's entries are also written
+   to the originated-route store, and flushed, before that hold applies them
+   (`batch::apply_journalled`): the batch holds the store's lock for one hold at
+   a time, so the block waits for one hold and its store write
+   ([#523](https://github.com/dbrucknr/ironbgp/issues/523)).
 5. **Answer with the count and `persistence: EPHEMERAL`**, a few bytes whatever
    the batch size
    ([ADR-061](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-061--a-request-that-changes-state-is-answered-within-the-limit-it-was-sent-under)).
