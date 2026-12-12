@@ -357,12 +357,12 @@ fn update_frame(extra: &[u8], prefix: Option<&str>) -> Vec<u8> {
 
 async fn unimplemented_family_source(stream: TcpStream) {
     let mut framed = do_handshake(stream).await;
-    let frames = [
+    let updates = [
         update_frame(&evpn_mp_reach(), Some(MIXED_PREFIX)),
         update_frame(&evpn_mp_reach(), None),
         update_frame(&[], Some(LATER_PREFIX)),
     ];
-    for frame in &frames {
+    for frame in &updates {
         if framed.get_mut().write_all(frame).await.is_err() {
             println!("SOURCE_CLOSED: while sending");
             return;

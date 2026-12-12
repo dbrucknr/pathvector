@@ -22,7 +22,8 @@ use std::net::Ipv6Addr;
 use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin};
 
 use super::{
-    AsnWidth, BgpMessage, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix, UpdateMessage,
+    AsnWidth, BgpMessage, MpReachNlri, MpReachUndecoded, MpUnreachNlri, PathAttribute, Prefix,
+    UpdateMessage,
 };
 
 /// RFC 4760 §3, type code 14.
@@ -144,6 +145,33 @@ fn mp_unreach_listed_last_is_encoded_first() {
     });
     let mut attrs = MP_UNREACH_2001_DB8_32.to_vec();
     attrs.extend_from_slice(&ORIGIN_IGP);
+    assert_eq!(msg.encode_with(AsnWidth::Four), frame_update(&attrs));
+}
+
+/// RFC 7606 §5.1 is about the attribute, not its family: an
+/// `MP_REACH_NLRI` of a family whose encoding is not implemented (here L2VPN
+/// EVPN, AFI 25, SAFI 70), kept undecoded, is encoded first too.
+#[test]
+fn undecoded_mp_reach_listed_last_is_encoded_first() {
+    // AFI 25, SAFI 70, a 4-octet next hop 192.0.2.1, Reserved, one octet of
+    // NLRI the encoder does not interpret.
+    let value = vec![0x00, 25, 70, 4, 192, 0, 2, 1, 0x00, 0x03];
+    let msg = BgpMessage::Update(UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath::new()),
+            PathAttribute::MpReachNlriUndecoded(MpReachUndecoded {
+                afi_safi: AfiSafi::new(ironbgp_types::Afi::new(25), ironbgp_types::Safi::new(70)),
+                value: value.clone(),
+            }),
+        ],
+        announced: vec![],
+    });
+    let mut attrs = vec![0x80, MP_REACH_NLRI, u8::try_from(value.len()).unwrap()];
+    attrs.extend_from_slice(&value);
+    attrs.extend_from_slice(&ORIGIN_IGP);
+    attrs.extend_from_slice(&EMPTY_AS_PATH);
     assert_eq!(msg.encode_with(AsnWidth::Four), frame_update(&attrs));
 }
 

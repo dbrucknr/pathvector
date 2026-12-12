@@ -764,10 +764,8 @@ proptest::proptest! {
                 return Err(proptest::test_runner::TestCaseError::fail("misframed, yet clean"));
             };
             let recovery = UpdateRecovery::classify(m);
-            proptest::prop_assert_eq!(
-                recovery.notification(),
-                Some(&optional_attribute_error(&attribute))
-            );
+            let expected = optional_attribute_error(&attribute);
+            proptest::prop_assert_eq!(recovery.notification(), Some(&expected));
         }
     }
 }

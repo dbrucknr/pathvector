@@ -1122,11 +1122,14 @@ fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u
 }
 
 /// Whether `attr` is `MP_REACH_NLRI` or `MP_UNREACH_NLRI` (RFC 4760 §3, §4),
-/// the attributes RFC 7606 §5.1 requires to be encoded first.
+/// the attributes RFC 7606 §5.1 requires to be encoded first, whatever their
+/// family: an undecoded one included.
 fn is_mp_nlri_attribute(attr: &PathAttribute) -> bool {
     matches!(
         attr,
-        PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
+        PathAttribute::MpReachNlri(_)
+            | PathAttribute::MpReachNlriUndecoded(_)
+            | PathAttribute::MpUnreachNlri(_)
     )
 }
 
