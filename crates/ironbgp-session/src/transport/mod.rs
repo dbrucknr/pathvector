@@ -54,7 +54,7 @@ use crate::fsm::{
 pub use crate::fsm::{InvalidSendHoldTime, SendHoldTime, UpdateSender};
 use crate::message::{
     AsnWidth, BgpMessage, Capability, CeaseError, DecodeFailureClass, MessageSizeLimit,
-    NotificationError, NotificationMessage, OpenMessage, UpdateMessage,
+    NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
 };
 
 use crate::fsm::{Damping, refuses_retry};
@@ -694,7 +694,20 @@ fn administrative(n: &NotificationMessage) -> bool {
 
 /// Logs a NOTIFICATION this side sends: INFO for an administrative Cease,
 /// WARN for everything else, which reports an error or a limit (ADR-079).
+///
+/// Every NOTIFICATION this side sends passes here, so each peer OPEN this side
+/// refuses is counted here too, on the session's connection or a collision
+/// candidate's: `ironbgp_session_open_refused_total{peer, reason}`, `reason`
+/// from [`open_refused_reason`].
 fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, on: Connection) {
+    if let NotificationError::OpenMessage(subcode) = n.error {
+        metrics::counter!(
+            "ironbgp_session_open_refused_total",
+            "peer" => peer.to_string(),
+            "reason" => open_refused_reason(subcode)
+        )
+        .increment(1);
+    }
     let (error_code, error_subcode) = n.error.codes();
     let connection = on.field();
     if administrative(n) {
@@ -717,6 +730,22 @@ fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, on: Connection) 
             notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
             "NOTIFICATION sent"
         );
+    }
+}
+
+/// The `reason` label of `ironbgp_session_open_refused_total`: the OPEN
+/// Message Error subcode sent (RFC 4271 §6.2, RFC 5492 §5, RFC 9234 §4.2). A
+/// closed set, so a peer cannot add series.
+fn open_refused_reason(subcode: OpenMsgError) -> &'static str {
+    match subcode {
+        OpenMsgError::UnsupportedVersionNumber => "unsupported_version_number",
+        OpenMsgError::BadPeerAs => "bad_peer_as",
+        OpenMsgError::BadBgpIdentifier => "bad_bgp_identifier",
+        OpenMsgError::UnsupportedOptionalParameter => "unsupported_optional_parameter",
+        OpenMsgError::UnacceptableHoldTime => "unacceptable_hold_time",
+        OpenMsgError::UnsupportedCapability => "unsupported_capability",
+        OpenMsgError::RoleMismatch => "role_mismatch",
+        OpenMsgError::Unknown(_) => "other",
     }
 }
 

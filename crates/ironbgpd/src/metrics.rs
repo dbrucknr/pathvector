@@ -107,6 +107,8 @@
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
 //                                                                      events were not being consumed (64 held)
 //     ironbgp_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
+//     ironbgp_session_open_refused_total{peer, reason}           — peer OPENs refused with an OPEN Message Error; reason:
+//                                                                      the subcode, e.g. role_mismatch (RFC 9234 §4.2)
 //     ironbgp_session_close_drain_expired_total{peer}            — retired sessions whose peer had not ended the connection
 //                                                                      by the close deadline (ADR-058)
 //     ironbgp_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic

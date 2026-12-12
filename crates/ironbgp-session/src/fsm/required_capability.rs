@@ -42,8 +42,9 @@ impl RequiredCapability {
     ///
     /// Several instances of a code are separate advertisements (RFC 5492 §4),
     /// so one that matches is enough, and identical copies change nothing. A
-    /// value the decoder does not recognize ([`Capability::Unknown`], as for an
-    /// unassigned Role) meets nothing.
+    /// value the decoder does not recognize ([`Capability::Unknown`]) meets
+    /// nothing. An unassigned Role is one of those, but [`Self::Role`] is not
+    /// judged here: `validate_open` refuses it with Role Mismatch.
     pub(super) fn is_met_by(self, advertised: &[Capability]) -> bool {
         advertised
             .iter()
