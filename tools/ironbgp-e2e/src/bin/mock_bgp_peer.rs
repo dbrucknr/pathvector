@@ -123,9 +123,12 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
 
     // Keep the session alive (short hold_time in the e2e config) while the
     // test polls ironbgpd's gRPC surface for the outcome.
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if framed.send(BgpMessage::Keepalive).await.is_err() {
                     return;
                 }
@@ -137,4 +140,13 @@ async fn handle_connection(stream: tokio::net::TcpStream) {
             }
         }
     }
+}
+
+/// A KEEPALIVE timer whose first tick is one `period` from now. Unlike a
+/// `sleep` created inside a `select!` loop, it is not restarted by each
+/// message received.
+fn keepalive_every(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
 }

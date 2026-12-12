@@ -175,9 +175,13 @@ async fn two_byte_observer(stream: TcpStream) {
     let parts = framed.into_parts();
     let mut stream = parts.io;
     let mut buf: Vec<u8> = parts.read_buf.to_vec();
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(3),
+        Duration::from_secs(3),
+    );
 
     loop {
-        let (msg_type, body) = read_raw_message(&mut stream, &mut buf).await;
+        let (msg_type, body) = read_raw_message(&mut stream, &mut buf, &mut keepalive).await;
         if msg_type != MSG_UPDATE {
             continue;
         }
@@ -231,6 +235,11 @@ async fn two_byte_observer(stream: TcpStream) {
 }
 
 const MSG_UPDATE: u8 = 2;
+/// RFC 4271 §4.4: marker (16 × 0xFF), length 19, type 4.
+const KEEPALIVE_FRAME: [u8; 19] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0, 19, 4,
+];
 const ATTR_AS_PATH: u8 = 2;
 const ATTR_AS4_PATH: u8 = 17;
 const SEG_CONFED_SET: u8 = 4;
@@ -239,7 +248,11 @@ const SEG_CONFED_SEQUENCE: u8 = 3;
 /// Reads one complete BGP message (RFC 4271 §4.1: 16-byte marker, 2-byte
 /// length, 1-byte type) from `stream`, using `buf` as the carry-over buffer.
 /// Returns the message type and the body after the 19-byte header.
-async fn read_raw_message(stream: &mut TcpStream, buf: &mut Vec<u8>) -> (u8, Vec<u8>) {
+async fn read_raw_message(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    keepalive: &mut tokio::time::Interval,
+) -> (u8, Vec<u8>) {
     loop {
         if buf.len() >= 19 {
             let len = usize::from(u16::from_be_bytes([buf[16], buf[17]]));
@@ -254,10 +267,21 @@ async fn read_raw_message(stream: &mut TcpStream, buf: &mut Vec<u8>) -> (u8, Vec
                 return (msg_type, body);
             }
         }
-        let n = stream
-            .read_buf(buf)
-            .await
-            .expect("read from ironbgpd failed");
+        // Waiting for ironbgpd's UPDATE can outlast the 9 s hold time this
+        // mock advertises on a slow host, so send a KEEPALIVE every 3 s (a
+        // third of it, RFC 4271 §4.4) while the read is pending. `read_buf`
+        // is cancel-safe: a tick never loses bytes already read.
+        let n = loop {
+            tokio::select! {
+                read = stream.read_buf(buf) => break read.expect("read from ironbgpd failed"),
+                _ = keepalive.tick() => {
+                    stream
+                        .write_all(&KEEPALIVE_FRAME)
+                        .await
+                        .expect("send KEEPALIVE to ironbgpd");
+                }
+            }
+        };
         assert!(
             n > 0,
             "connection closed unexpectedly while waiting for UPDATE"
@@ -354,12 +378,9 @@ fn parse_segments(value: &[u8], octets: usize) -> Option<RawPath> {
 /// Keepalive-only hold loop over the raw stream (the observer has no codec
 /// any more once it has taken the stream apart).
 async fn hold_forever_raw(mut stream: TcpStream) {
-    // RFC 4271 §4.4: marker (16 × 0xFF), length 19, type 4.
-    let mut keepalive = vec![0xFFu8; 16];
-    keepalive.extend_from_slice(&[0, 19, 4]);
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
-        if stream.write_all(&keepalive).await.is_err() {
+        if stream.write_all(&KEEPALIVE_FRAME).await.is_err() {
             return;
         }
     }

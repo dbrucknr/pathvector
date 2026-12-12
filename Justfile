@@ -219,6 +219,15 @@ docs-serve:
 # GoBGP version embedded in the gobgpd Docker image.
 gobgp-version := "4.12.0"
 
+# Tag for every e2e image. The harness reads the same variable
+# (tools/ironbgp-e2e/src/images.rs), so `IRONBGP_E2E_IMAGE_TAG=lane-x just
+# e2e-images` builds images that a test run with the same variable uses, and
+# parallel runs on one Docker host don't rebuild each other's images. CI uses
+# the default, `latest`. Exported so that `just e2e-image-tag=lane-x e2e`
+# reaches the harness too.
+e2e-image-tag := env_var_or_default("IRONBGP_E2E_IMAGE_TAG", "latest")
+export IRONBGP_E2E_IMAGE_TAG := e2e-image-tag
+
 # Build the gobgpd test image.
 # GoBGP only ships Linux binaries, so both images are always Linux containers.
 # On Apple Silicon, Docker Desktop runs a native linux/arm64 VM — no QEMU.
@@ -226,12 +235,12 @@ _build-gobgpd-image:
     #!/usr/bin/env bash
     set -euo pipefail
     ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-    echo "Building ironbgp-gobgpd-test:latest (linux/${ARCH})..."
+    echo "Building ironbgp-gobgpd-test:{{e2e-image-tag}} (linux/${ARCH})..."
     docker build \
         --build-arg TARGETARCH="${ARCH}" \
         --build-arg GOBGP_VERSION={{gobgp-version}} \
         -f tools/ironbgp-e2e/Dockerfile \
-        -t ironbgp-gobgpd-test:latest \
+        -t ironbgp-gobgpd-test:{{e2e-image-tag}} \
         .
 
 # Build the ironbgpd test image (multi-stage Rust build inside Docker).
@@ -241,30 +250,30 @@ _build-gobgpd-image:
 _build-ironbgpd-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-e2e:latest..."
+    echo "Building ironbgp-e2e:{{e2e-image-tag}}..."
     docker build \
         --target ironbgpd \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t ironbgp-e2e:latest \
+        -t ironbgp-e2e:{{e2e-image-tag}} \
         .
 
 # Build the BIRD test image (BIRD 3, built from the release tarball).
 _build-bird-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-bird-test:latest..."
+    echo "Building ironbgp-bird-test:{{e2e-image-tag}}..."
     docker build \
         -f tools/ironbgp-e2e/Dockerfile.bird \
-        -t ironbgp-bird-test:latest \
+        -t ironbgp-bird-test:{{e2e-image-tag}} \
         tools/ironbgp-e2e/
 
 _build-frr-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-frr-test:latest..."
+    echo "Building ironbgp-frr-test:{{e2e-image-tag}}..."
     docker build \
         -f tools/ironbgp-e2e/Dockerfile.frr \
-        -t ironbgp-frr-test:latest \
+        -t ironbgp-frr-test:{{e2e-image-tag}} \
         tools/ironbgp-e2e/
 
 # Build the mock RTR server test image — shares Dockerfile.ironbgpd's
@@ -273,11 +282,11 @@ _build-frr-image:
 _build-mock-rtr-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-mock-rtr-test:latest..."
+    echo "Building ironbgp-mock-rtr-test:{{e2e-image-tag}}..."
     docker build \
         --target mock-rtr \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t ironbgp-mock-rtr-test:latest \
+        -t ironbgp-mock-rtr-test:{{e2e-image-tag}} \
         .
 
 # Build the mock BGP peer test image — shares Dockerfile.ironbgpd's
@@ -285,11 +294,11 @@ _build-mock-rtr-image:
 _build-mock-bgp-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-mock-bgp-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-peer-test:{{e2e-image-tag}}..."
     docker build \
         --target mock-bgp-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t ironbgp-mock-bgp-peer-test:latest \
+        -t ironbgp-mock-bgp-peer-test:{{e2e-image-tag}} \
         .
 
 # Build the mock BGP dialer test image — shares Dockerfile.ironbgpd's
@@ -297,11 +306,11 @@ _build-mock-bgp-peer-image:
 _build-mock-bgp-dialer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-mock-bgp-dialer-test:latest..."
+    echo "Building ironbgp-mock-bgp-dialer-test:{{e2e-image-tag}}..."
     docker build \
         --target mock-bgp-dialer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t ironbgp-mock-bgp-dialer-test:latest \
+        -t ironbgp-mock-bgp-dialer-test:{{e2e-image-tag}} \
         .
 
 # Build the mock BGP fault-peer test image — shares Dockerfile.ironbgpd's
@@ -309,11 +318,11 @@ _build-mock-bgp-dialer-image:
 _build-mock-bgp-fault-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-mock-bgp-fault-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-fault-peer-test:{{e2e-image-tag}}..."
     docker build \
         --target mock-bgp-fault-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t ironbgp-mock-bgp-fault-peer-test:latest \
+        -t ironbgp-mock-bgp-fault-peer-test:{{e2e-image-tag}} \
         .
 
 # Build the mock BGP collision-peer test image — shares Dockerfile.ironbgpd's
@@ -321,11 +330,11 @@ _build-mock-bgp-fault-peer-image:
 _build-mock-bgp-collision-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-mock-bgp-collision-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-collision-peer-test:{{e2e-image-tag}}..."
     docker build \
         --target mock-bgp-collision-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t ironbgp-mock-bgp-collision-peer-test:latest \
+        -t ironbgp-mock-bgp-collision-peer-test:{{e2e-image-tag}} \
         .
 
 # Build the mock BGP GR-peer test image — shares Dockerfile.ironbgpd's
@@ -333,11 +342,11 @@ _build-mock-bgp-collision-peer-image:
 _build-mock-bgp-gr-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-mock-bgp-gr-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-gr-peer-test:{{e2e-image-tag}}..."
     docker build \
         --target mock-bgp-gr-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t ironbgp-mock-bgp-gr-peer-test:latest \
+        -t ironbgp-mock-bgp-gr-peer-test:{{e2e-image-tag}} \
         .
 
 # Build the mock BGP attr-peer test image — shares Dockerfile.ironbgpd's
@@ -345,11 +354,11 @@ _build-mock-bgp-gr-peer-image:
 _build-mock-bgp-attr-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-mock-bgp-attr-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-attr-peer-test:{{e2e-image-tag}}..."
     docker build \
         --target mock-bgp-attr-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t ironbgp-mock-bgp-attr-peer-test:latest \
+        -t ironbgp-mock-bgp-attr-peer-test:{{e2e-image-tag}} \
         .
 
 # Build the mock BGP AS4_PATH-peer test image — shares Dockerfile.ironbgpd's
@@ -357,15 +366,29 @@ _build-mock-bgp-attr-peer-image:
 _build-mock-bgp-as4path-peer-image:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building ironbgp-mock-bgp-as4path-peer-test:latest..."
+    echo "Building ironbgp-mock-bgp-as4path-peer-test:{{e2e-image-tag}}..."
     docker build \
         --target mock-bgp-as4path-peer \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd \
-        -t ironbgp-mock-bgp-as4path-peer-test:latest \
+        -t ironbgp-mock-bgp-as4path-peer-test:{{e2e-image-tag}} \
         .
 
 # Build all test images (idempotent — Docker layer cache keeps rebuilds fast).
 e2e-images: _build-gobgpd-image _build-ironbgpd-image _build-bird-image _build-frr-image _build-mock-rtr-image _build-mock-bgp-peer-image _build-mock-bgp-dialer-image _build-mock-bgp-fault-peer-image _build-mock-bgp-collision-peer-image _build-mock-bgp-gr-peer-image _build-mock-bgp-attr-peer-image _build-mock-bgp-as4path-peer-image
+
+# Print the ID of each e2e image under the current tag, so a run's output
+# shows which builds it tested. Each test also logs the IDs it resolved
+# (visible in nextest's output for a failed test, or with --no-capture).
+e2e-image-ids:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for image in ironbgp-gobgpd-test ironbgp-e2e ironbgp-bird-test ironbgp-frr-test \
+        ironbgp-mock-rtr-test ironbgp-mock-bgp-peer-test ironbgp-mock-bgp-dialer-test \
+        ironbgp-mock-bgp-fault-peer-test ironbgp-mock-bgp-collision-peer-test \
+        ironbgp-mock-bgp-gr-peer-test ironbgp-mock-bgp-attr-peer-test \
+        ironbgp-mock-bgp-as4path-peer-test; do
+        echo "$image:{{e2e-image-tag}} $(docker image inspect --format '{{"{{"}}.Id{{"}}"}} {{"{{"}}.Created{{"}}"}}' "$image:{{e2e-image-tag}}")"
+    done
 
 # Run end-to-end tests.
 # Both gobgpd and ironbgpd run as Docker containers on an isolated bridge
@@ -379,7 +402,7 @@ e2e-images: _build-gobgpd-image _build-ironbgpd-image _build-bird-image _build-f
 # reasonably powerful local machine; lower it if Docker Desktop's resource
 # limits make runs flaky. Requires cargo-nextest — see CONTRIBUTING.md.
 # Run end-to-end tests against Docker containers (requires Docker + cargo-nextest)
-e2e: e2e-images
+e2e: e2e-images e2e-image-ids
     cargo clippy -p ironbgp-e2e --all-targets -- -D warnings
     cargo nextest run -p ironbgp-e2e --test-threads 8
 

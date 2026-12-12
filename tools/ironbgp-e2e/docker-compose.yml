@@ -24,7 +24,7 @@ services:
       dockerfile: tools/ironbgp-e2e/Dockerfile
       args:
         TARGETARCH: ${ARCH:-arm64}
-    image: ironbgp-gobgpd-test:latest
+    image: ironbgp-gobgpd-test:${IRONBGP_E2E_IMAGE_TAG:-latest}
     volumes:
       - ./fixtures/gobgp.toml:/etc/gobgp/gobgpd.conf:ro
     networks:
@@ -35,7 +35,7 @@ services:
     build:
       context: ../..
       dockerfile: tools/ironbgp-e2e/Dockerfile.ironbgpd
-    image: ironbgp-e2e:latest
+    image: ironbgp-e2e:${IRONBGP_E2E_IMAGE_TAG:-latest}
     volumes:
       - ./fixtures/ironbgpd.toml:/etc/ironbgpd.toml:ro
     command: ["/etc/ironbgpd.toml"]

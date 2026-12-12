@@ -22,9 +22,10 @@
 //! router holds now ([`Receiver::received`]) and whether it was ever sent a
 //! prefix at all ([`Receiver::ever_received`]).
 //!
-//! ironbgpd runs from [`IRONBGPD_IMAGE`], or from the image named by
-//! [`DAEMON_IMAGE_VARIABLE`], so that a recorded run can name the exact image
-//! it used while other runs rebuild the shared tag.
+//! Each image is resolved by [`crate::images`]: ironbgpd runs from
+//! [`IRONBGPD_IMAGE`], or from the image named by [`DAEMON_IMAGE_VARIABLE`],
+//! so that a recorded run can name the exact image it used while other runs
+//! rebuild the shared tag.
 
 use std::{
     io::Write as _,
@@ -46,7 +47,7 @@ use tempfile::NamedTempFile;
 use crate::{
     BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE,
     MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_grpc_port, alloc_test_id,
-    wait_container_healthy, wait_for_established,
+    image_reference, wait_container_healthy, wait_for_established,
 };
 
 /// Names the ironbgpd image (`name` or `name:tag`) to run instead of
@@ -159,7 +160,7 @@ impl Receiver {
         };
         let container = run(&RunSpec {
             name,
-            image: &format!("{image}:latest"),
+            image: &image_reference(image),
             network,
             address,
             privileged,
@@ -380,8 +381,7 @@ impl NextHopHarness {
 
         let config = daemon_config(family, daemon, &preserving, &rewriting_router, rewriting);
         let grpc_port = alloc_grpc_port();
-        let daemon_image = std::env::var(DAEMON_IMAGE_VARIABLE)
-            .unwrap_or_else(|_| format!("{IRONBGPD_IMAGE}:latest"));
+        let daemon_image = image_reference(IRONBGPD_IMAGE);
         let container = run(&RunSpec {
             name: &format!("ironbgpd-next-hop-{test_id}"),
             image: &daemon_image,

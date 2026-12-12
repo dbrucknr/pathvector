@@ -11,7 +11,8 @@ Docker must be running.
 | Command | What it does / when |
 |---|---|
 | `just e2e` | Builds every image (`just e2e-images`), runs `cargo clippy -p ironbgp-e2e --all-targets -- -D warnings`, then `cargo nextest run -p ironbgp-e2e --test-threads 8` |
-| `just e2e-images` | Only builds the images. Idempotent; the Docker layer cache keeps it fast |
+| `just e2e-images` | Only builds the images, tagged `IRONBGP_E2E_IMAGE_TAG` (default `latest`). Idempotent; the Docker layer cache keeps it fast |
+| `just e2e-image-ids` | Prints the ID of each image under that tag; `just e2e` runs it before the suite |
 | `cargo nextest run -p ironbgp-e2e --test-threads 4` | The suite as CI runs it, once the images exist |
 
 **Rebuild the image after changing daemon code.** The tests run whatever
@@ -28,25 +29,39 @@ failures. `just e2e` rebuilds for you; a bare `cargo nextest run` does not.
 | `cargo nextest run -p ironbgp-e2e --test origination originated_route_appears_in_rib` | One test |
 | `NEXTEST_RETRIES=0 cargo nextest run -p ironbgp-e2e --test <file> --no-fail-fast` | No retries, so a flaky pass cannot hide a failure. `ironbgp-e2e` otherwise gets 2 retries for a known host-port race (`.config/nextest.toml`) |
 
-## Against an image of your own
+## Against images of your own
 
-`ironbgp-e2e:latest` is shared by every checkout on the machine: another
-worktree's `just e2e-images` replaces it under your run. For a result you will
-cite, or when several worktrees run e2e at once, build a uniquely tagged image
-and point the harness at it with `IRONBGP_E2E_DAEMON_IMAGE` (`name:tag`):
+The e2e images are tagged `latest` by default, and those tags are shared by
+every checkout on the machine: another worktree's `just e2e-images` replaces
+them under your run, and your test then runs that worktree's binary. For a
+result you will cite, or when several worktrees run e2e at once, give the run
+a tag of its own with `IRONBGP_E2E_IMAGE_TAG`. The Justfile's image recipes
+tag what they build with it, and the harness starts every image (ironbgpd,
+GoBGP, BIRD, FRR and each mock peer) under it:
+
+```sh
+export IRONBGP_E2E_IMAGE_TAG="lane-$(git rev-parse --short HEAD)"
+just e2e-images
+just e2e-image-ids      # record the image IDs with the result
+NEXTEST_RETRIES=0 cargo nextest run -p ironbgp-e2e --test unknown_transitive_attribute --no-fail-fast
+```
+
+Each test also logs the ID of every image it resolves, as
+`ironbgp-e2e: image <name:tag> is sha256:… <created>`, in its captured
+output (shown for a failed test, or with `--no-capture`).
+
+One image can be replaced on its own with its variable, `name:tag` or a bare
+`name` that takes the run's tag: `IRONBGP_E2E_DAEMON_IMAGE` for ironbgpd, and
+`IRONBGP_E2E_GOBGPD_IMAGE`, `IRONBGP_E2E_BIRD_IMAGE`, `IRONBGP_E2E_FRR_IMAGE`,
+`IRONBGP_E2E_MOCK_RTR_IMAGE` and `IRONBGP_E2E_MOCK_BGP_<KIND>_IMAGE` for the
+others (the full list is `IMAGES` in `tools/ironbgp-e2e/src/images.rs`):
 
 ```sh
 tag="ironbgp-e2e-$(git rev-parse --short HEAD):latest"
 docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
-docker image inspect --format '{{.Id}}' "$tag"      # record the image digest with the result
 IRONBGP_E2E_DAEMON_IMAGE="$tag" NEXTEST_RETRIES=0 \
   cargo nextest run -p ironbgp-e2e --test originated_next_hop_receivers --no-fail-fast
 ```
-
-The variable replaces only the ironbgpd image, for harnesses started
-through testcontainers and through `docker run` alike; the peer images
-(`ironbgp-gobgpd-test`, `ironbgp-bird-test`, `ironbgp-frr-test`, the
-`ironbgp-mock-*-test` images) still come from `just e2e-images`.
 
 The same variable runs a new test against an older daemon, which is how a
 negative control is shown: build `main` (or the commit before a fix) into its

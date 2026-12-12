@@ -764,10 +764,24 @@ the `ironbgpd` container. Routes are injected via `docker exec <id> gobgp global
 
 | Image | Built from | Purpose |
 |---|---|---|
-| `ironbgp-gobgpd-test:latest` | `tools/ironbgp-e2e/Dockerfile` | GoBGP 4.12.0 on Alpine; includes `gobgp` CLI |
-| `ironbgp-bird-test:latest` | `tools/ironbgp-e2e/Dockerfile.bird` | BIRD 3.4.1, built from the release tarball; includes `birdc` |
-| `ironbgp-frr-test:latest` | `tools/ironbgp-e2e/Dockerfile.frr` | FRR 10.7.1, FRR's official image with `bgpd` enabled; includes `vtysh` |
-| `ironbgp-e2e:latest` | `tools/ironbgp-e2e/Dockerfile.ironbgpd` | Multi-stage Rust build; debian:bookworm-slim runtime |
+| `ironbgp-gobgpd-test` | `tools/ironbgp-e2e/Dockerfile` | GoBGP 4.12.0 on Alpine; includes `gobgp` CLI |
+| `ironbgp-bird-test` | `tools/ironbgp-e2e/Dockerfile.bird` | BIRD 3.4.1, built from the release tarball; includes `birdc` |
+| `ironbgp-frr-test` | `tools/ironbgp-e2e/Dockerfile.frr` | FRR 10.7.1, FRR's official image with `bgpd` enabled; includes `vtysh` |
+| `ironbgp-e2e` | `tools/ironbgp-e2e/Dockerfile.ironbgpd` | Multi-stage Rust build; debian:bookworm-slim runtime |
+
+The mock peers (`ironbgp-mock-*-test`) are built from stages of
+`Dockerfile.ironbgpd`. Every image is tagged `latest` unless
+`IRONBGP_E2E_IMAGE_TAG` names another tag. The Justfile's image recipes and the
+harness both read it, so `IRONBGP_E2E_IMAGE_TAG=lane-x just e2e-images` builds
+the images that a test run with `IRONBGP_E2E_IMAGE_TAG=lane-x` starts. Use a tag
+of your own whenever another checkout may run e2e on the same Docker host: the
+`latest` tags are shared, and a rebuild from another branch makes your run test
+that branch's binary (TESTING_LESSONS.md, entry 20). Each image also has a
+variable of its own (`IRONBGP_E2E_DAEMON_IMAGE`, `IRONBGP_E2E_MOCK_BGP_ATTR_PEER_IMAGE`,
+… listed in `tools/ironbgp-e2e/src/images.rs`). Each test logs the image ID it
+resolved for every image (`ironbgp-e2e: image <name:tag> is sha256:…`), and
+`just e2e-image-ids` prints them, so a report can name the builds it ran. See
+[docs/src/commands/e2e.md](docs/src/commands/e2e.md#against-images-of-your-own).
 
 All are Linux/arm64 on Apple Silicon and Linux/amd64 on x86 CI runners. The GoBGP
 version is pinned in the `Justfile` (`gobgp-version := "4.12.0"`) and in
