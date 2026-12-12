@@ -2144,7 +2144,10 @@ the one or few next hops the controller uses.
      it changes, even though selection's result cannot change with it.
 2. **Index.** The Loc-RIB keeps, per next hop, the set of prefixes with a candidate
    through it, maintained where candidates are inserted, replaced and removed, and the
-   token of each next hop as of the last re-resolution.
+   token of each next hop as of the last re-resolution. A prefix is in a next hop's set
+   exactly while one of its candidates uses it, so an insert through a next hop another
+   candidate of the prefix already uses leaves the set alone (#522: inserting it anyway
+   cost about 10 % of the daemon's CPU taking in eight full tables).
 3. **Re-resolution.** On a kernel change, `reresolve` reads one token per distinct next
    hop and queues the dependents of every next hop whose token changed. It evaluates
    nothing. A next hop that changes again while its dependents are being walked starts
@@ -3132,6 +3135,10 @@ longer refused for not pairing with the connection that is gone.
 
 **Date:** 2026-12-06
 **Status:** Accepted (issue #281, the batch-hold finding)
+*Amended 2026-12-12 (#523):* with the originated-route store on (ADR-073), decision 1 did
+not hold: a batch kept the store's journal for all of its holds. A batch now takes the
+journal for one hold at a time; see "Amendment: one hold at a time with the store too" at
+the end.
 
 ### Context
 
@@ -3307,6 +3314,116 @@ path is the guarantee, as it already was for any later configuration change.
   random single changes between holds, and checks after every hold and at the end against
   a model that applies the writes one at a time in lock order; with no single change it
   also checks equality with the same batch applied in one hold.
+
+### Amendment: one hold at a time with the store too (2026-12-12, #523)
+
+**Defect.** ADR-073 added a second lock in front of the state lock: the originated-route
+store's journal, a first-in, first-out mutex that every origination and withdrawal holds
+from before its store write until after it is applied, so that the store's order is the
+RIB's. A batch took the journal once, wrote the whole batch, applied it in holds and
+released it after the last hold. A single change takes the journal first, so it waited for
+the whole batch and its write, not one hold. Every latency figure above, and ADR-082's,
+was measured without a store; the latency test ran with `store: None`. With
+`forwarding_state_after_crash` on, a debug build measured 386 ms for a single change
+behind a quarter-size batch, against 3 ms without the store (the audit of 2026-12-12).
+
+**Decision.** With a store, a batch takes the journal for **one hold of the state lock at
+a time** (`grpc_batch::apply_journalled`), and writes only what that hold applies:
+
+1. Take the journal. If the daemon is stopping, stop (nothing more is written).
+2. For originations: write and flush that hold's run.
+3. Take the state lock, check for a stop as before, apply the run, release the lock.
+4. For withdrawals: write and flush what the hold applied.
+5. Release the journal.
+
+A single change queued for the journal meanwhile is granted it before the batch's next
+turn (the mutex is first in, first out), so it waits for what is left of the turn under
+way: one hold and one store write. Without a store nothing changes.
+
+**Why the order still holds** (ADR-073 decision 2: the store's order is the RIB's, and
+the store is never short of the RIB):
+
+- Every change to originated routes, single or a batch's run, is written and applied in
+  one turn at the journal, and the state lock is taken for originated routes only inside
+  such a turn (the RPCs are the only writers). Turns are totally ordered, so two changes
+  to one prefix are applied in the order of their turns and written in that order too.
+  Within a run, records are in request order, which is the order the run applies them.
+- In a turn, what is written before the hold is an origination and what is written after
+  is a withdrawal. A turn cut off (a stop, a caller that goes away, a failed write) can
+  only leave the store with an origination not applied or without a withdrawal applied:
+  extra routes, never missing ones.
+
+**Rejected: write the whole batch first, then release the journal between holds.** Not
+equivalent. A single change to a prefix the batch has written but not yet applied would be
+written after the batch's record and applied before the batch's entry: a single
+withdrawal leaves the store without a route the RIB then holds. For a withdraw batch
+written after its last hold, a single origination between a hold that withdrew the prefix
+and the final write is followed by the batch's withdrawal record: the same. Both are
+negative controls below.
+
+**The run of an origination hold is fixed before the hold.** It is written before the
+hold, so the hold must apply all of it; a hold that stopped at the clock would leave
+written but unapplied entries behind it when the journal is released, which is the case
+just rejected. So with a store an origination hold applies its whole run, and the time
+limit sizes the next run instead: the entries the hold applied before the clock said it
+was over, or, if it never did, what the time used says would fit, at most twice the run
+(`grpc_batch::next_run`); the first run is 16 entries and the count limit (4,096) bounds
+every run. With steady cost a hold takes about the time limit, as before; a cost that
+rises between two holds overruns once, by that rise, and the next run is smaller.
+Withdrawal holds stop at the clock as before, since they write after.
+
+**Costs.** One write and `fdatasync` per hold of a batch with the store on, in place of
+one per batch: for the largest batch (some 144,000 routes), some 35–70 holds in a release
+build, so as many flushes, each in the batch's own time and outside the state lock. The
+first holds of a batch are small (16 entries, then growing) until the rate is known. Not
+measured on the target disk; the outbound and origination benchmarks are to be re-run.
+
+**Observable.** `ironbgpd_originated_store_journal_wait_seconds{kind}` records how long a
+single change (`grpc_originate`, `grpc_withdraw`) waited for the journal. Each batch counts
+the holds it finished under the journal, and a single change reads every batch's count
+when it joins the journal's queue and when it gets the journal. With several batches
+under way it may rightly wait for one turn of each, so what is judged is the most any one
+batch advanced. More than one, which the design rules out, is counted in `ironbgpd_single_change_waited_past_one_hold_total{kind}` and
+logged at WARN with `batch_holds` and `waited_ms`.
+
+**Evidence** (`grpc_batch_tests.rs`):
+
+- `with_a_store_a_single_change_between_two_holds_does_not_wait_for_the_batch`: a batch
+  paused after its first hold; a single change made then is applied and written while the
+  batch stays paused. Fails on `main` before the fix for both batch kinds.
+- `with_a_store_a_single_change_waits_for_at_most_one_batch_hold`: `singles_during`'s
+  harness with the store on for both, a quarter-size batch originated and then withdrawn
+  with `HoldLimits::DAEMON`. The batch holds each single change waited through are
+  counted from the state lock's trace between its place in the journal's queue and its
+  grant (sequence numbers, not clocks): at most one, and some changes waited for exactly
+  one; no batch hold over the work bound. Negative control
+  `the_store_latency_check_fails_when_the_batch_holds_the_journal`
+  (`Mutant::BatchHoldsJournal`, the code before the fix): a single change waited through
+  234–253 holds.
+- `with_a_store_the_store_replays_to_the_rib_whatever_the_interleaving` (proptest):
+  random batches (originate or withdraw), one to five entries a hold, random single
+  changes, often to the batch's own prefixes, between holds, and a caller that goes away
+  at a random hold. After every hold and at the end, the store read by the test's own
+  fold of the record format equals the routes the daemon lists, MED included, and the
+  model; the file reads back whole. Negative control
+  `the_store_order_check_fails_when_a_batch_is_written_whole`
+  (`Mutant::BatchWrittenWhole`, the rejected alternative): the store ends short of the RIB
+  for each direction.
+- Failure paths: a shutdown between holds
+  (`with_a_store_a_batch_stopped_by_a_shutdown_leaves_the_store_the_rib`); a caller gone
+  after a run is written and before it is applied
+  (`with_a_store_a_batch_cut_off_after_writing_leaves_the_store_a_superset`, then later
+  single changes are written in order after it); a withdrawal cut off before it is applied
+  (the existing `a_withdrawal_cut_off_before_it_is_applied_leaves_the_route_in_the_store`).
+- `a_single_change_that_waited_past_one_batch_hold_is_counted_and_logged`: the metric,
+  the counter and the WARN line.
+- Against the binary: `originate_response_bound.rs`,
+  `with_the_store_a_single_change_does_not_wait_for_a_batch_of_the_largest_size` (the
+  largest batch and a quarter of it with the store on; every single change's journal wait
+  recorded and none counted past one hold), and `forwarding_state_after_crash.rs`,
+  `a_crash_during_a_batch_with_single_changes_keeps_every_acknowledged_change` (SIGKILL
+  during alternating 20,000-route batches and single changes; every acknowledged single
+  change is in the store as answered, and the next start reads it intact and sets F).
 
 ---
 
@@ -4263,7 +4380,8 @@ that a start that **cannot** show the state was preserved does not claim it.
    - **The store is never short of the RIB.** Every accepted origination or withdrawal
      (`OriginateRoute(s)`, `WithdrawOriginatedRoute(s)`, the only writers of originated
      routes) is appended and flushed (`fdatasync`) under a lock held from before it is
-     applied until after, so the store's order is the RIB's. An **origination is written
+     applied until after, so the store's order is the RIB's (a batch holds it, and writes,
+     one hold of the state lock at a time: ADR-064's amendment, #523). An **origination is written
      before** it is applied, a **withdrawal after**: whatever cuts a request off (a stop,
      a caller that goes away, a batch stopped part way), the store holds every route the
      RIB does, and perhaps more. A refused request writes nothing. So the store holds a
@@ -4362,7 +4480,11 @@ true; it covers more than the router kept.
 ### Consequences and costs
 
 - A write and a flush per change, under a lock that serializes originations with each other
-  (not with the rest of the daemon), before the change is applied. Measured below.
+  (not with the rest of the daemon), before the change is applied. Measured below. A batch
+  holds that lock for one hold of the state lock at a time, writing only what that hold
+  applies, so a single change waits for one hold of a batch (ADR-064 decision 1); as first
+  written a batch held it for all of its holds, and a single change waited for the whole
+  batch (#523, ADR-064's amendment).
 - Disk: about one table's size, twice over at most between compactions; a crash loop without
   `CompleteReplay` grows it by one replay per start until a `CompleteReplay` compacts it. A
   full disk falls back to F = 0 at the next start (decision 2).
@@ -5079,12 +5201,15 @@ the matching domains were unregistered. That check was a search, not legal clear
 ## ADR-082 — A single change goes ahead of the later changes a session still owes
 
 **Date:** 2026-12-10
-**Status:** Accepted (issue #281)
+**Status:** Accepted (issue #281). *Reconfirmed 2026-12-12 (#523):* the figures below were
+measured without the originated-route store; with it, the one-hold bound this ADR builds on
+did not hold until ADR-064's amendment of that date. The decision is unchanged.
 
 ### Context
 
 ADR-064 bounds how long a single `OriginateRoute` or `WithdrawOriginatedRoute` waits for
-the state lock while a large batch is applied: one hold. That is the time until the
+the state lock while a large batch is applied: one hold (with the originated-route store
+on, one hold and its store write; ADR-064's amendment). That is the time until the
 change is applied, not until it reaches the peer. A batch's routes are marked, per
 session, in the set of later changes (`FamilyQueue::changes`), which is sent oldest
 first. A peer that reads slower than the daemon applies a batch leaves a backlog there,

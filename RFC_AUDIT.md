@@ -700,7 +700,7 @@ one of them security-relevant.
 
 | Clause | Confidence | Notes | What would close this out |
 |---|---|---|---|
-| Role Capability: code 9, length 1, values 0-4 defined, 5-255 unassigned | Confirmed correct | `test_role_capability_roundtrip_all_defined_values`, `test_role_capability_unrecognized_value_decodes_as_unknown` (per `crates/ironbgp-session/RFC.md`) | Existing test suite |
+| Role Capability: code 9, length 1, values 0-4 defined, 5-255 unassigned | **Corrected 2026-12-12: was a gap, now fixed.** Decoding without error was right; treating a received unassigned value as no capability was not. §4.2 compares every received Role Capability: an unassigned one corresponds to nothing in Table 2 and differs from any other value | `test_role_capability_unrecognized_value_decodes_as_unknown`; `every_local_and_received_role_pair_follows_table_2`, `any_set_of_received_roles_follows_rfc_9234`, `tests/role_mismatch.rs` | — |
 | We MUST NOT advertise multiple Role Capability instances ourselves | Confirmed correct | Our own `capabilities` list is built deterministically from config with at most one `Capability::Role` push — no code path could accidentally emit two | — |
 | Role-pair correctness: if both sides advertise, pair MUST be one of {Provider↔Customer, RS↔RS-Client, Peer↔Peer}, else MUST reject with Role Mismatch (code 2, subcode 11) | Confirmed correct | `validate_open` (`fsm/mod.rs:704-723`), `test_role_pair_matrix` (25 combinations) | Existing test suite |
 | Backward compatibility: Role sent but not received (or vice versa) is not a mismatch by default | Confirmed correct | `test_role_absent_on_peer_side_is_not_a_mismatch`, `test_role_absent_locally_is_not_a_mismatch` | Existing test suite |

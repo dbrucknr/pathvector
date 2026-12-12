@@ -57,6 +57,11 @@
 //                                                                      (grpc_originate_batch, grpc_withdraw_batch, and
 //                                                                      grpc_originate_batch_check reads; ADR-064), so the
 //                                                                      count is its holds and each sample one hold's time
+//     ironbgpd_originated_store_journal_wait_seconds{kind}       — with the originated-route store on, how long a single
+//                                                                      change waited for the store's journal before it was
+//                                                                      written (kind: grpc_originate|grpc_withdraw). A batch
+//                                                                      holds the journal one hold at a time, so this is at
+//                                                                      most one batch hold and its store write (#523)
 //     ironbgpd_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
 //     ironbgp_session_event_send_blocked_seconds{peer}           — how long a session's events waited for room in its full
 //                                                                      event channel. The task is not parked: it holds the events,
@@ -100,6 +105,10 @@
 //                                                                      (RFC 8538 §4.1). family: ipv4_unicast|ipv6_unicast.
 //                                                                      No series until a route is removed
 //     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
+//     ironbgpd_single_change_waited_past_one_hold_total{kind}    — single changes that waited for the originated-route
+//                                                                      store's journal through more than one hold of a batch,
+//                                                                      which the design rules out (#523); each is also logged
+//                                                                      at WARN. No series until one does
 //     ironbgpd_grpc_requests_too_large_total{method}             — management requests refused, before the method ran,
 //                                                                      for being over the 4 MiB request limit
 //                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
@@ -113,6 +122,8 @@
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
 //                                                                      events were not being consumed (64 held)
 //     ironbgp_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
+//     ironbgp_session_open_refused_total{peer, reason}           — peer OPENs refused with an OPEN Message Error; reason:
+//                                                                      the subcode, e.g. role_mismatch (RFC 9234 §4.2)
 //     ironbgp_session_close_drain_expired_total{peer}            — retired sessions whose peer had not ended the connection
 //                                                                      by the close deadline (ADR-058)
 //     ironbgp_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic
@@ -451,9 +462,51 @@ pub fn on_route_update(peer: IpAddr) {
 // timers, the outbound pump and every management call, and a path that forgot
 // to refresh a gauge left it stale (#459).
 
+/// A configured peer's Adj-RIB-In and Adj-RIB-Out gauges, kept by
+/// `DaemonState` from the peer's first count until it is removed (#522).
+///
+/// `sync_received` and `sync_advertised` set these on every change, for every
+/// peer a propagation pass looks at (#459). Looking a gauge up by name for
+/// each set formats the peer's address and searches the registry: about 3 %
+/// of the daemon's CPU taking in eight full tables. A handle's set is one
+/// atomic store.
+///
+/// A handle writes to the recorder installed when it was made, so one is made
+/// at the peer's first count, which comes after the recorder is installed at
+/// startup, and dropped when the peer is removed: a peer added again gets new
+/// ones.
+pub struct PeerRibGauges {
+    adj_rib_in: metrics::Gauge,
+    adj_rib_out: metrics::Gauge,
+}
+
+impl PeerRibGauges {
+    pub fn new(peer: IpAddr) -> Self {
+        let p = peer.to_string();
+        Self {
+            adj_rib_in: metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()),
+            adj_rib_out: metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p),
+        }
+    }
+
+    /// As [`set_adj_rib_in`].
+    #[allow(clippy::cast_precision_loss)]
+    pub fn set_adj_rib_in(&self, prefixes: usize) {
+        self.adj_rib_in.set(prefixes as f64);
+    }
+
+    /// As [`set_adj_rib_out`].
+    #[allow(clippy::cast_precision_loss)]
+    pub fn set_adj_rib_out(&self, prefixes: usize) {
+        self.adj_rib_out.set(prefixes as f64);
+    }
+}
+
 /// Sets `peer`'s Adj-RIB-In gauge. Called only from
 /// `DaemonState::sync_received`, the one place the per-peer count the
-/// management API reports is derived, so the two cannot disagree.
+/// management API reports is derived, so the two cannot disagree: through the
+/// peer's [`PeerRibGauges`], or here for an address that is not a configured
+/// peer.
 #[allow(clippy::cast_precision_loss)]
 pub fn set_adj_rib_in(peer: IpAddr, prefixes: usize) {
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => peer.to_string())

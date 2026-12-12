@@ -214,6 +214,15 @@ interleaved runs):
   is the session's queue and the sockets, and it grows as the peer slows: the
   target holds for peers that take in about 1 MB/s or more. Not covered: a
   real router (#287), more than one peer.
+- All of the above ran without the originated-route store. With
+  `forwarding_state_after_crash` on (the pilot's setting) a single change
+  waited for every hold of a batch until #523; it now waits for one hold and
+  that hold's store write, shown in process by count and against the binary by
+  `ironbgpd_single_change_waited_past_one_hold_total`. The figures above have
+  not been re-measured with the store on, and the batch now flushes the store
+  once per hold rather than once per batch: re-run `urgent_during_batch.rs`
+  and the origination capacity benchmark with the store on, on the target
+  disk.
 
 Re-evaluation after a kernel routing-table change (#421, ADR-034) re-runs
 selection only for the prefixes whose next hop resolves differently, 4,096
