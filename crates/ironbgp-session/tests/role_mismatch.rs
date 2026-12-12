@@ -8,13 +8,25 @@
 //! the BGP speaker MUST reject the connection using the Role Mismatch
 //! Notification (code 2, subcode 11)."
 //!
-//! A test binary of its own: `tracing` caches, per process, whether anything
-//! wants an event, and the metrics and log subscriber here are thread-local,
-//! so each test runs on a current-thread runtime.
+//! The metrics recorder is thread-local, so each test runs on a
+//! current-thread runtime. The log subscriber is process-wide ([`log`]), and
+//! every test installs it before anything else.
+//!
+//! Why not a thread-local subscriber (`set_default`): `tracing` caches per
+//! process whether anything wants a span or event, decided when the callsite
+//! is first reached. While only one subscriber is registered, tracing-core
+//! decides from the default subscriber *of the thread that reaches it first*
+//! (`Rebuilder::JustOne`). The control test reaches the `session` span with
+//! no subscriber of its own, so if it got there first, after this test had
+//! set its own, the span was cached as unwanted: the WARN line was still
+//! logged, but without the `session{peer=...}` span, in a few runs per
+//! thousand under `cargo test`'s threads. A global subscriber is every
+//! thread's default, so whichever thread is first decides for it. The test
+//! below makes another thread reach the span first on purpose.
 
 use std::io::Write;
-use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
@@ -47,9 +59,29 @@ impl Write for Captured {
     }
 }
 
-/// A session that advertises the Customer Role and dials `listener`.
-async fn start_as_customer(listener: &TcpListener) -> SpawnedSessionHandle {
-    let handle = spawn(SessionConfig {
+/// Everything logged in this process, by every test: the subscriber is
+/// installed as the global default on first use. Call it before a test does
+/// anything that can log or open a span, so that no thread reaches a callsite
+/// while the subscriber is only half installed.
+fn log() -> &'static Captured {
+    static LOG: OnceLock<Captured> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let log = Captured::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("nothing else in this binary sets a global subscriber");
+        log
+    })
+}
+
+/// The configuration of a session that advertises the Customer Role and
+/// dials `peer`.
+fn customer(peer: SocketAddr) -> SessionConfig {
+    SessionConfig {
         ttl: ironbgp_session::transport::ttl::SessionTtl::OsDefault,
         close_drains: ironbgp_session::transport::CloseDrains::default(),
         local_as: 64496,
@@ -63,12 +95,17 @@ async fn start_as_customer(listener: &TcpListener) -> SpawnedSessionHandle {
         peer_as: Some(64497),
         confederation_member: false,
         public_as: 64496,
-        peer_addr: listener.local_addr().unwrap(),
+        peer_addr: peer,
         tcp_md5: None,
         idle_hold: IdleHoldPolicy::default(),
         connect_retry_time: Duration::from_millis(100),
         send_hold_time: SendHoldTime::default(),
-    });
+    }
+}
+
+/// A session that advertises the Customer Role and dials `listener`.
+async fn start_as_customer(listener: &TcpListener) -> SpawnedSessionHandle {
+    let handle = spawn(customer(listener.local_addr().unwrap()));
     handle.start().await;
     handle
 }
@@ -146,15 +183,20 @@ async fn an_unassigned_role_is_refused_counted_and_logged() {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _metrics = metrics::set_default_local_recorder(&recorder);
-    let log = Captured::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _log = tracing::subscriber::set_default(subscriber);
+    let log = log();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // The `session` span's callsite is first reached by a thread with no
+    // subscriber of its own, as the control test's thread may do. That must
+    // not stop this test's lines from being logged in the span.
+    let peer_addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        drop(ironbgp_session::transport::session_span(&customer(
+            peer_addr,
+        )));
+    })
+    .join()
+    .unwrap();
     let _handle = start_as_customer(&listener).await;
     let mut peer = answer_with_roles(&listener, &[5]).await;
 
@@ -184,6 +226,7 @@ async fn a_corresponding_role_proceeds_and_is_not_counted() {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _metrics = metrics::set_default_local_recorder(&recorder);
+    log();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let _handle = start_as_customer(&listener).await;

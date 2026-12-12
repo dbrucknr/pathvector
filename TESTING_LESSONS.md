@@ -407,3 +407,32 @@ tests force the collision by offering a held port (#500).
 **Check.** What does the step the harness retries read or change on disk
 before it fails? Does a test force the retry (`Site::offer_first` with a held
 port) and check that the outcome is the one without it?
+
+## 19. A thread-local log subscriber sees only callsites its thread reached first
+
+**The rule.** A test that asserts on log output must not depend on a
+`tracing` subscriber set with `set_default` (thread-local) when other tests
+in the same process can reach the same spans or events. Put such a test in a
+binary of its own with one test, or install one global subscriber that every
+test in the binary sets up first, before anything logs.
+
+**What happened.** `tracing` caches, per process, whether any subscriber wants
+a callsite, decided when the callsite is first reached. While only one
+subscriber is registered, tracing-core 0.1 decides from the default
+subscriber of the thread that reaches it first (`Rebuilder::JustOne`), not
+from every registered one. In `role_mismatch.rs` (#535) the control test,
+with no subscriber, sometimes reached the `session` span after the other test
+had set its own, and cached it as unwanted. The WARN line was still logged,
+because only the capturing thread reached that event, but it lacked
+`peer=`: 4 failures in 2000 runs under `cargo test`'s threads. It passed
+under nextest, which runs each test in a process of its own. The test file
+already followed `send_hold_log.rs`'s "one test per binary" rule until the
+control test was added beside it. It now installs a global subscriber, and
+it makes another thread reach the span first on purpose: with
+`set_default`, that fails 20 runs in 20 (#541).
+
+**Check.** Does the binary hold another test that logs, or that reaches the
+same spans, while this one captures with `set_default`? Does the test force
+the order that breaks it (another thread reaching the callsite first),
+rather than waiting for the scheduler to find it?
+
