@@ -21,7 +21,7 @@ git worktree add -b <topic> ../ironbgp-<topic> origin/main
 
 Each worktree has its own `target/` (a cold first build) and its own
 `lint-linux` volume, but they share the Docker daemon, so use a
-[uniquely tagged e2e image](commands/e2e.md#against-an-image-of-your-own).
+[uniquely tagged set of e2e images](commands/e2e.md#against-images-of-your-own).
 
 ## 2. Make the change, with its evidence
 

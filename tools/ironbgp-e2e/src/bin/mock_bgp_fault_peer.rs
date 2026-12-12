@@ -363,9 +363,12 @@ async fn malformed_update_origin(stream: TcpStream) {
     // Hold the session open so the test can observe the withdrawal without
     // racing a session teardown.
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -488,9 +491,12 @@ async fn attribute_flags_conflict_update(stream: TcpStream) {
     // Hold the session open so the test can observe the withdrawal without
     // racing a session teardown.
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -612,9 +618,12 @@ async fn malformed_otc_update(stream: TcpStream) {
     // Hold the session open so the test can observe the withdrawal without
     // racing a session teardown.
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -751,9 +760,12 @@ async fn missing_origin_update(stream: TcpStream) {
     // (RFC 7606 §3(d) treat-as-withdraw, not a NOTIFICATION/session reset).
     let mut stream = framed.into_inner();
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -872,9 +884,12 @@ async fn duplicate_mp_reach_update(stream: TcpStream) {
     // instead of the fix's own `MalformedAttributeList` — a false signal
     // unrelated to the code under test.
     let mut ticks = 0;
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(1));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(1)) => {
+            _ = keepalive.tick() => {
                 if framed.send(BgpMessage::Keepalive).await.is_err() {
                     return;
                 }
@@ -968,9 +983,12 @@ async fn ebgp_local_pref_update(stream: TcpStream) {
     // indefinitely regardless of how LOCAL_PREF ends up handled.
     let mut stream = framed.into_inner();
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -1038,9 +1056,12 @@ async fn gr_duplicate_capabilities_open(stream: TcpStream) {
     // (peer_gr_restart_time) without racing a session teardown.
     let mut stream = framed.into_inner();
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -1222,9 +1243,12 @@ async fn rfc5065_confed_segment_with_nlri_update(stream: TcpStream) {
     // (RFC 7606 §3(e) treat-as-withdraw, not a NOTIFICATION/session reset).
     let mut stream = framed.into_inner();
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -1307,9 +1331,12 @@ async fn rfc5065_confed_segment_no_nlri_update(stream: TcpStream) {
     // alive shows up as "no NOTIFICATION arrives" rather than an unrelated
     // hold-timer expiry.
     let mut ticks = 0;
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(1));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(1)) => {
+            _ = keepalive.tick() => {
                 if framed.send(BgpMessage::Keepalive).await.is_err() {
                     return;
                 }
@@ -1429,9 +1456,12 @@ async fn rfc5065_confed_member_wrong_first_segment_with_nlri_update(stream: TcpS
     // (RFC 7606 §3(e) treat-as-withdraw, not a NOTIFICATION/session reset).
     let mut stream = framed.into_inner();
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -1511,9 +1541,12 @@ async fn rfc5065_confed_member_wrong_first_segment_no_nlri_update(stream: TcpStr
     // alive shows up as "no NOTIFICATION arrives" rather than an unrelated
     // hold-timer expiry.
     let mut ticks = 0;
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(1));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(1)) => {
+            _ = keepalive.tick() => {
                 if framed.send(BgpMessage::Keepalive).await.is_err() {
                     return;
                 }
@@ -1611,9 +1644,12 @@ async fn confederation_id_loop_update(stream: TcpStream) {
 
     let mut stream = framed.into_inner();
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -1700,9 +1736,12 @@ async fn replacement_update(
     // must survive it.
     let mut stream = framed.into_inner();
     let mut buf = [0u8; 256];
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(3));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(3)) => {
+            _ = keepalive.tick() => {
                 if stream.write_all(&keepalive_frame()).await.is_err() {
                     return;
                 }
@@ -1796,9 +1835,12 @@ async fn unrecognized_well_known_attribute_update(stream: TcpStream) {
     // fix that leaves the session alive must show up as "no NOTIFICATION
     // arrives," not an unrelated hold-timer expiry.
     let mut ticks = 0;
+    // An interval, not a sleep re-armed on every message: ironbgpd's own
+    // KEEPALIVEs would otherwise keep resetting it, and this side would never send.
+    let mut keepalive = keepalive_every(Duration::from_secs(1));
     loop {
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(1)) => {
+            _ = keepalive.tick() => {
                 if framed.send(BgpMessage::Keepalive).await.is_err() {
                     return;
                 }
@@ -1845,4 +1887,13 @@ async fn unrecognized_well_known_attribute_update(stream: TcpStream) {
             }
         }
     }
+}
+
+/// A KEEPALIVE timer whose first tick is one `period` from now. Unlike a
+/// `sleep` created inside a `select!` loop, it is not restarted by each
+/// message received.
+fn keepalive_every(period: Duration) -> tokio::time::Interval {
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
 }

@@ -57,9 +57,9 @@ use ironbgp_client::{
     types::{Origin, OriginateRouteParams, ReplayOutcome},
 };
 use ironbgp_e2e::{
-    BIRD_IMAGE, ContainerGuard, DockerNetwork, IRONBGPD_GRPC_PORT, SubnetPool, alloc_grpc_port,
-    alloc_test_id, bird_ip, bird_ironbgpd_ip, docker_start,
-    receiving_next_hop::DAEMON_IMAGE_VARIABLE, wait_container_healthy, wait_for_established,
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
+    alloc_grpc_port, alloc_test_id, bird_ip, bird_ironbgpd_ip, docker_start, image_reference,
+    wait_container_healthy, wait_for_established,
 };
 use tempfile::NamedTempFile;
 
@@ -70,10 +70,9 @@ const RESTART_TIME: u16 = 120;
 /// How long the daemon stays down.
 const DOWN: Duration = Duration::from_secs(2);
 
-/// The ironbgpd image: `IRONBGP_E2E_DAEMON_IMAGE` (`name:tag`), else
-/// `ironbgp-e2e:latest`.
+/// The ironbgpd image, as `ironbgp_e2e::images` resolves it.
 fn daemon_image() -> String {
-    std::env::var(DAEMON_IMAGE_VARIABLE).unwrap_or_else(|_| "ironbgp-e2e:latest".to_owned())
+    image_reference(IRONBGPD_IMAGE)
 }
 
 fn bird_config(ironbgpd_ip: &str) -> NamedTempFile {

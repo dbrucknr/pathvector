@@ -428,3 +428,24 @@ journal's queue and its grant.
 **Check.** What does the caller take before the lock the test traces? Is the
 test run with each setting that adds one?
 
+## 20. A shared image tag can run another branch's binary
+
+**The rule.** A test run names the build it tests, and records which build
+ran. On a Docker host that several checkouts share, give each run's images a
+tag of its own (`IRONBGP_E2E_IMAGE_TAG`), and keep the image IDs the harness
+logs with the result.
+
+**What happened.** Parallel agents each ran `just e2e-images` and the suite in
+their own worktree, all against `ironbgp-e2e:latest` and the shared
+`ironbgp-mock-*-test:latest` images. A rebuild in one worktree replaced the
+images another run was about to start, so that run tested the other branch's
+daemon or mock peer. `IRONBGP_E2E_DAEMON_IMAGE` already moved the daemon, but
+the mock images were started as `GenericImage::new(NAME, "latest")`, which no
+variable could change. Every image now resolves through
+`tools/ironbgp-e2e/src/images.rs`, which the Justfile shares a tag variable
+with; a unit test fails if a harness names a tag of its own, or if the Justfile
+builds an image under another tag.
+
+**Check.** Does the result say which image IDs ran? Could another checkout
+have rebuilt any image the test starts, mock peers included, between the build
+and the run?

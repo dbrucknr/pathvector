@@ -30,8 +30,8 @@ commands, which the pages in this chapter quote exactly.
 
 | Recipe | Runs |
 |---|---|
-| `just e2e` | `e2e-images`, the `ironbgp-e2e` clippy, then the suite with 8 threads |
-| `just e2e-images` | Builds the GoBGP, ironbgpd, BIRD, FRR and every mock-peer image |
+| `just e2e` | `e2e-images`, `e2e-image-ids`, the `ironbgp-e2e` clippy, then the suite with 8 threads |
+| `just e2e-images` | Builds the GoBGP, ironbgpd, BIRD, FRR and every mock-peer image, tagged `IRONBGP_E2E_IMAGE_TAG` (default `latest`) |
 | `just e2e-up` / `just e2e-logs` / `just e2e-down` | The `tools/ironbgp-e2e/docker-compose.yml` environment |
 
 ## Local interop
