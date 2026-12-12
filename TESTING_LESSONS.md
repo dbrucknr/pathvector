@@ -429,7 +429,7 @@ under nextest, which runs each test in a process of its own. The test file
 already followed `send_hold_log.rs`'s "one test per binary" rule until the
 control test was added beside it. It now installs a global subscriber, and
 it makes another thread reach the span first on purpose: with
-`set_default`, that fails 20 runs in 20 (#PR_NUMBER).
+`set_default`, that fails 20 runs in 20 (#541).
 
 **Check.** Does the binary hold another test that logs, or that reaches the
 same spans, while this one captures with `set_default`? Does the test force
