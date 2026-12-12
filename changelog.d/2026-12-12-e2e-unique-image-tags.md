@@ -20,3 +20,13 @@ Unit tests check the resolution rule, that no harness names a tag of its own
 (a source scan), and that the Justfile builds every listed image under the
 shared tag; each check has a control that makes it fail. TESTING_LESSONS.md
 entry 20 records the lesson.
+
+The mock peers also kept their sessions alive unreliably. Most sent
+KEEPALIVEs from a `sleep` created inside a `select!` loop, so every message
+from ironbgpd restarted it; with the 9 s hold time they advertise, ironbgpd
+sends a KEEPALIVE every 3 s, and messages arriving under 3 s apart stopped
+the mock from sending any. The AS4_PATH observer sent none at all while it
+waited for its route. They now use an interval that messages don't reset,
+and the AS4_PATH observer sends KEEPALIVEs while it reads (as PR #540 does
+for the attribute observer). A paused-time test shows the old loop sends
+nothing while messages arrive 2.9 s apart and the new one sends every 3 s.
