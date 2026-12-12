@@ -135,6 +135,12 @@ pub(crate) enum Mutant {
     /// later changes already pending: it waits behind a batch's backlog, as
     /// before ADR-082.
     SingleChangesNotAhead,
+    /// End-of-RIB removes every route held stale at re-establishment, as
+    /// before the fix for MP_REACH_NLRI refreshes: a refreshed route goes too.
+    EndOfRibIgnoresRefresh,
+    /// Stale routes removed at End-of-RIB or by the stale timer are not
+    /// counted in `ironbgpd_bgp_gr_stale_routes_removed_total`.
+    StaleRemovalUncounted,
 }
 
 thread_local! {

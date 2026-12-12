@@ -36,8 +36,8 @@ use std::time::Duration;
 
 use ironbgp_client::{DaemonClient, types::SessionState};
 use ironbgp_e2e::{
-    GR_DROPPED_PREFIX, GR_KEPT_PREFIX, GrReconnectHarness, wait_for_log_lines, wait_for_route,
-    wait_for_route_withdrawn,
+    GR_DROPPED_PREFIX, GR_DROPPED_PREFIX_V6, GR_KEPT_PREFIX, GR_KEPT_PREFIX_V6, GrReconnectHarness,
+    wait_for_log_lines, wait_for_route, wait_for_route_withdrawn,
 };
 
 const BOTH: [&str; 2] = [GR_KEPT_PREFIX, GR_DROPPED_PREFIX];
@@ -215,4 +215,87 @@ async fn frr_restart_without_preserved_forwarding_removes_stale_routes_at_reesta
     wait_for_route(&mut h.client, GR_KEPT_PREFIX, Duration::from_secs(10))
         .await
         .expect("FRR's remaining route did not come back");
+}
+
+/// RFC 4724 §4.2 with every route in MP_REACH_NLRI (RFC 4760), IPv4 and IPv6
+/// unicast: "The Receiving Speaker MUST replace the stale routes by the routing
+/// updates received from the peer. Once the End-of-RIB marker for an address
+/// family is received from the peer, it MUST immediately remove any routes
+/// from the peer that are still marked as stale for that address family."
+///
+/// The mock re-announces one route per family in MP_REACH_NLRI and holds both
+/// End-of-RIB markers until `eor`. The re-announced routes must survive their
+/// End-of-RIB, the others must go. Before the fix, the IPv4 route refreshed in
+/// MP_REACH_NLRI was removed at End-of-RIB.
+#[tokio::test]
+async fn routes_refreshed_in_mp_reach_survive_end_of_rib() {
+    const ALL: [&str; 4] = [
+        GR_KEPT_PREFIX,
+        GR_DROPPED_PREFIX,
+        GR_KEPT_PREFIX_V6,
+        GR_DROPPED_PREFIX_V6,
+    ];
+    let mut h = GrReconnectHarness::scripted("reconnect-f-set-mp").await;
+    wait_for_log_lines(
+        &h.ironbgpd_id,
+        "received IPv6 unicast End-of-RIB marker",
+        1,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the first session did not finish its initial update");
+    for prefix in [GR_KEPT_PREFIX_V6, GR_DROPPED_PREFIX_V6] {
+        wait_for_route(&mut h.client, prefix, Duration::from_secs(10))
+            .await
+            .unwrap_or_else(|e| panic!("before the session is lost: {e}"));
+    }
+    drop_session(&mut h).await;
+    h.control("resume");
+    let verdict = h.wait_for_reestablishment().await;
+    assert!(
+        verdict.contains("held_v4=2")
+            && verdict.contains("held_v6=2")
+            && verdict.contains("ipv4=KeepUntilEndOfRib")
+            && verdict.contains("ipv6=KeepUntilEndOfRib"),
+        "{verdict}"
+    );
+    // No wait is needed for the refreshes: the mock sends them before its
+    // End-of-RIB on the same connection, and ironbgpd applies one session's
+    // UPDATEs in order, so they are in before the End-of-RIB is read.
+    for prefix in ALL {
+        wait_for_route(&mut h.client, prefix, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|e| panic!("re-established, before End-of-RIB: {e}"));
+    }
+    assert_eq!(h.end_of_rib_count(), 1, "End-of-RIB must not be out yet");
+
+    h.control("eor");
+
+    wait_for_log_lines(
+        &h.ironbgpd_id,
+        "received IPv6 unicast End-of-RIB marker",
+        2,
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the second IPv6 End-of-RIB did not arrive");
+    for prefix in [GR_DROPPED_PREFIX, GR_DROPPED_PREFIX_V6] {
+        wait_for_route_withdrawn(&mut h.client, prefix, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|e| panic!("End-of-RIB did not remove {prefix}: {e}"));
+    }
+    // Both End-of-RIBs are processed: a refreshed route removed by either
+    // would already be gone.
+    for prefix in [GR_KEPT_PREFIX, GR_KEPT_PREFIX_V6] {
+        let route = h
+            .client
+            .get_best_route(prefix)
+            .await
+            .expect("get_best_route");
+        assert!(
+            route.is_some(),
+            "RFC 4724 §4.2: {prefix}, refreshed in MP_REACH_NLRI, was removed at End-of-RIB"
+        );
+    }
+    assert_eq!(h.end_of_rib_count(), 2);
 }

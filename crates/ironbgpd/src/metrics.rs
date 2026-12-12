@@ -93,6 +93,12 @@
 //                                                                      MP_UNREACH_NLRI or End-of-RIB. family: ipv4_unicast|
 //                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
 //                                                                      kind: announcement|withdrawal|end_of_rib
+//     ironbgpd_bgp_gr_stale_routes_removed_total{peer, family, reason}
+//                                                                    — Graceful Restart stale routes deleted because the peer
+//                                                                      did not refresh them: reason end_of_rib (RFC 4724 §4.2,
+//                                                                      still stale at the family's End-of-RIB) or stale_timer
+//                                                                      (RFC 8538 §4.1). family: ipv4_unicast|ipv6_unicast.
+//                                                                      No series until a route is removed
 //     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
 //     ironbgpd_grpc_requests_too_large_total{method}             — management requests refused, before the method ran,
 //                                                                      for being over the 4 MiB request limit
@@ -622,6 +628,23 @@ pub fn on_unnegotiated_discard(peer: IpAddr, family: &'static str, kind: &'stati
         "kind" => kind
     )
     .increment(1);
+}
+
+/// Add `count` to `ironbgpd_bgp_gr_stale_routes_removed_total`: Graceful
+/// Restart stale routes of `peer` deleted because the peer did not refresh
+/// them. `family` and `reason` come from closed sets (`ipv4_unicast` /
+/// `ipv6_unicast`; `end_of_rib` / `stale_timer`). A `count` of `0` is a no-op.
+pub fn on_gr_stale_removed(peer: IpAddr, family: &'static str, reason: &'static str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    metrics::counter!(
+        "ironbgpd_bgp_gr_stale_routes_removed_total",
+        "peer" => peer.to_string(),
+        "family" => family,
+        "reason" => reason
+    )
+    .increment(count as u64);
 }
 
 #[cfg(test)]

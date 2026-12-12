@@ -8059,6 +8059,12 @@ pub async fn wait_for_peer_absent(
 pub const GR_KEPT_PREFIX: &str = "10.150.0.0/24";
 /// See [`GR_KEPT_PREFIX`].
 pub const GR_DROPPED_PREFIX: &str = "10.150.1.0/24";
+/// The IPv6 routes of the `reconnect-f-set-mp` scenario, kept and dropped as
+/// [`GR_KEPT_PREFIX`] and [`GR_DROPPED_PREFIX`]. Match `TEST_PREFIX_V6` and
+/// `UNREFRESHED_PREFIX_V6` in `mock_bgp_gr_peer.rs`.
+pub const GR_KEPT_PREFIX_V6: &str = "2001:db8:150::/48";
+/// See [`GR_KEPT_PREFIX_V6`].
+pub const GR_DROPPED_PREFIX_V6: &str = "2001:db8:151::/48";
 
 /// In ironbgpd's `session down` line when a lost session leaves stale
 /// routes behind (ADR-079). The line's `reason` field says whether a TCP
