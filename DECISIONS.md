@@ -3376,10 +3376,11 @@ first holds of a batch are small (16 entries, then growing) until the rate is kn
 measured on the target disk; the outbound and origination benchmarks are to be re-run.
 
 **Observable.** `ironbgpd_originated_store_journal_wait_seconds{kind}` records how long a
-single change (`grpc_originate`, `grpc_withdraw`) waited for the journal. The store counts
-the batch holds finished under the journal, and a single change reads the count when it
-joins the journal's queue and when it gets the journal; more than one, which the design
-rules out, is counted in `ironbgpd_single_change_waited_past_one_hold_total{kind}` and
+single change (`grpc_originate`, `grpc_withdraw`) waited for the journal. Each batch counts
+the holds it finished under the journal, and a single change reads every batch's count
+when it joins the journal's queue and when it gets the journal. With several batches
+under way it may rightly wait for one turn of each, so what is judged is the most any one
+batch advanced. More than one, which the design rules out, is counted in `ironbgpd_single_change_waited_past_one_hold_total{kind}` and
 logged at WARN with `batch_holds` and `waited_ms`.
 
 **Evidence** (`grpc_batch_tests.rs`):
