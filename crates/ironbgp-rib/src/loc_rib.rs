@@ -292,17 +292,39 @@ impl<A: IpAddress> LocRib<A> {
         let next_hop = route.next_hop;
         let entry = self.candidates.get_or_insert_with(key, Candidates::default);
         let previous = entry.winner();
+        // The watch links a prefix to a next hop exactly while one of its
+        // candidates uses it, so a next hop a candidate already uses needs no
+        // link. Most updates re-announce through a next hop the prefix
+        // already has, and the link they skip is an insert into a set as
+        // large as the table (#522).
+        let linked =
+            next_hop.is_some_and(|nh| entry.routes().iter().any(|(_, r)| r.next_hop == Some(nh)));
         let replaced = entry.upsert(peer, route).map(|old| old.next_hop);
+        #[cfg(test)]
+        let linked = if crate::mutants::active(crate::mutants::Mutant::LinkCheckSeesNewCandidate) {
+            next_hop.is_some_and(|nh| entry.routes().iter().any(|(_, r)| r.next_hop == Some(nh)))
+        } else {
+            linked
+        };
         if replaced.is_none() {
             *self.held.entry(peer).or_insert(0) += 1;
         }
+        #[cfg(test)]
+        let replaced = if crate::mutants::active(crate::mutants::Mutant::ReplaceKeepsOldNextHopLink)
+        {
+            None
+        } else {
+            replaced
+        };
         if let Some(Some(old)) = replaced
             && Some(old) != next_hop
             && !entry.routes().iter().any(|(_, r)| r.next_hop == Some(old))
         {
             self.watch.unlink(key, old);
         }
-        if let Some(next_hop) = next_hop {
+        if let Some(next_hop) = next_hop
+            && !linked
+        {
             self.watch.link(key, next_hop, oracle);
         }
         let next = self.recompute_best(key, previous, oracle);
@@ -666,6 +688,20 @@ impl<A: IpAddress> LocRib<A> {
     #[must_use]
     pub fn dependents_of(&self, next_hop: &ironbgp_types::NextHop) -> usize {
         self.watch.dependents_of(next_hop)
+    }
+
+    /// How many times the watch has been asked to link a prefix.
+    #[cfg(test)]
+    pub(crate) fn watch_links(&self) -> usize {
+        self.watch.links()
+    }
+
+    /// Every next hop the watch tracks, with the prefixes linked to it.
+    #[cfg(test)]
+    pub(crate) fn watched(
+        &self,
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeSet<Nlri<A>>> {
+        self.watch.watched()
     }
 
     /// `peer`'s candidate for `key`, if it has one.
