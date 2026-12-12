@@ -8,6 +8,10 @@
 // A management call's future is dropped when its client gives up. Once the
 // write starts, the rest therefore runs in a task of its own.
 
+use std::panic::AssertUnwindSafe;
+
+use futures::FutureExt as _;
+
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use crate::persistence::{
@@ -106,9 +110,37 @@ pub(crate) async fn change_policy(
     // Nothing has changed yet, so being dropped up to here does no harm.
     let saved_then_applied =
         save_and_apply(Arc::clone(state), writer, peer, direction, change, stored);
-    tokio::spawn(saved_then_applied)
-        .await
-        .unwrap_or_else(|e| Err(PolicyChangeError::Interrupted(e.to_string())))
+    let panics = state.read().await.handler_panics.clone();
+    let handler = format!("policy change ({direction} {change:?} for {peer})");
+    // A panic part way leaves the sidecar, the ledger and the peer's defaults
+    // in disagreement, and the state lock released rather than poisoned. It
+    // is caught in the task, so that it is reported even when the caller has
+    // gone, and ends the daemon as a panicking handler does (ADR-087).
+    let reporter = panics.clone();
+    let named = handler.clone();
+    let task = tokio::spawn(async move {
+        match AssertUnwindSafe(saved_then_applied).catch_unwind().await {
+            Ok(done) => done,
+            Err(payload) => {
+                let message = crate::supervision::panic_message(payload);
+                reporter.report(&named, &message);
+                Err(PolicyChangeError::Interrupted(format!(
+                    "panicked: {message}"
+                )))
+            }
+        }
+    });
+    match task.await {
+        Ok(done) => done,
+        Err(e) if e.is_panic() => {
+            let message = crate::supervision::panic_message(e.into_panic());
+            panics.report(&handler, &message);
+            Err(PolicyChangeError::Interrupted(format!(
+                "panicked: {message}"
+            )))
+        }
+        Err(e) => Err(PolicyChangeError::Interrupted(e.to_string())),
+    }
 }
 
 /// Writes `stored` (the checked form of `change`), then puts it in force,
@@ -145,6 +177,11 @@ async fn save_and_apply(
         }
         s.policy_ledger.effective(peer, direction)
     };
+    #[cfg(test)]
+    assert!(
+        !super::mutants::active(super::mutants::Mutant::PolicyChangePanics),
+        "injected panic in a policy change (#528)"
+    );
     // A peer can have a stored change and not be configured right now.
     if let Some(in_force) = in_force
         && s.import_policies.contains_key(&peer)

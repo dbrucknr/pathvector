@@ -35,6 +35,10 @@ pub(crate) enum Task {
     EventLoop,
     CommandProcessor,
     ManagementApi,
+    /// A management handler panicked (ADR-087): not a task of its own, but
+    /// the report of [`HandlerPanics`](crate::management::HandlerPanics),
+    /// watched as one.
+    ManagementHandler,
     FibWriter,
     HealthListener,
     BgpListener(ListenerFamily),
@@ -57,10 +61,11 @@ pub(crate) enum FailurePolicy {
 
 impl Task {
     /// Every task, so that each has a failure counter from the start.
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::EventLoop,
         Self::CommandProcessor,
         Self::ManagementApi,
+        Self::ManagementHandler,
         Self::FibWriter,
         Self::HealthListener,
         Self::BgpListener(ListenerFamily::Ipv4),
@@ -78,6 +83,7 @@ impl Task {
             Self::EventLoop => "event_loop",
             Self::CommandProcessor => "command_processor",
             Self::ManagementApi => "management_api",
+            Self::ManagementHandler => "management_handler",
             Self::FibWriter => "fib_writer",
             Self::HealthListener => "health_listener",
             Self::BgpListener(ListenerFamily::Ipv4) => "bgp_listener_ipv4",
@@ -103,6 +109,9 @@ impl Task {
             Self::EventLoop => Exit("event_loop_stopped"),
             Self::CommandProcessor => Exit("command_processor_stopped"),
             Self::ManagementApi => Exit("management_api_stopped"),
+            // The daemon's state may be half-changed: a handler's write guard
+            // is released, not poisoned, when it unwinds (ADR-087).
+            Self::ManagementHandler => Exit("management_handler_panicked"),
             // In either mode: routes already installed could no longer be
             // withdrawn.
             Self::FibWriter => Exit("fib_writer_stopped"),
@@ -185,7 +194,7 @@ fn describe<T: TaskExit>(outcome: Result<T, JoinError>) -> String {
     }
 }
 
-fn panic_message(payload: Box<dyn Any + Send>) -> String {
+pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
     match payload.downcast::<String>() {
         Ok(message) => *message,
         Err(payload) => payload
@@ -347,7 +356,7 @@ mod tests {
     /// than derived from `Task::policy`. `Ok` is a degradation, `Err` an
     /// exit. Both BGP listeners are up.
     type Expected = Result<&'static str, &'static str>;
-    const TABLE: [(Task, Expected, Expected); 11] = [
+    const TABLE: [(Task, Expected, Expected); 12] = [
         (
             Task::EventLoop,
             Err("event_loop_stopped"),
@@ -362,6 +371,12 @@ mod tests {
             Task::ManagementApi,
             Err("management_api_stopped"),
             Err("management_api_stopped"),
+        ),
+        // #528: a handler's panic can leave the state half-changed.
+        (
+            Task::ManagementHandler,
+            Err("management_handler_panicked"),
+            Err("management_handler_panicked"),
         ),
         (
             Task::FibWriter,

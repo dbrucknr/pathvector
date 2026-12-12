@@ -75,6 +75,15 @@ pub(crate) enum Mutant {
     /// An inbound connection whose TCP MD5 key changed while it was being
     /// accepted is routed to the session anyway (no `is_current` re-check).
     StaleInboundRouted,
+    /// A management batch panics in its first hold, after its first run is
+    /// applied (#528): the state is left half-changed.
+    BatchPanicsAfterARun,
+    /// A policy change panics after the policy ledger has changed, before
+    /// the peer's defaults follow (#528).
+    PolicyChangePanics,
+    /// The management server's catch-panic layer lets a panic through, as
+    /// before #528: a panicking handler unwinds only its connection's task.
+    PanicsUncaught,
     /// Routes of IPv4 unicast are applied whether or not the session
     /// negotiated it (ADR-057), as before.
     Ipv4GateOff,

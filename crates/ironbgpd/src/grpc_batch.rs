@@ -226,6 +226,17 @@ pub(crate) async fn off_the_runtime_logging(log: impl FnOnce() + Send + 'static)
     .await;
 }
 
+/// `Mutant::BatchPanicsAfterARun`: panics with a run applied and the hold's
+/// write guard held, as a defect in `apply` would.
+#[cfg(test)]
+fn panic_after_a_run() {
+    use crate::daemon::mutants::{Mutant, active};
+    assert!(
+        !active(Mutant::BatchPanicsAfterARun),
+        "injected panic in a batch hold after one run (#528)"
+    );
+}
+
 /// Entries put through `apply` at a time within a hold, between readings of
 /// the clock. A hold can run over its time by at most one such run.
 const STEP: usize = TIME_CHECK;
@@ -261,6 +272,8 @@ pub(crate) async fn apply_in_holds(
             let n = budget.left().min(STEP).min(total - applied).max(1);
             apply(&mut guard, n);
             applied += n;
+            #[cfg(test)]
+            panic_after_a_run();
             budget.spend(n);
             budget.check();
             if applied == total || budget.spent() {
@@ -416,6 +429,8 @@ pub(crate) async fn apply_journalled(
             };
             apply(&mut guard, n);
             applied += n;
+            #[cfg(test)]
+            panic_after_a_run();
             budget.spend(n);
             budget.check();
             if budget.spent() && in_time.is_none() {

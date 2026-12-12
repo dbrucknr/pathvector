@@ -378,3 +378,70 @@ async fn a_listing_shows_a_change_the_sidecar_already_holds() {
         "the sidecar held a change the listing did not"
     );
 }
+
+// ── A panic part way (#528, ADR-087) ──────────────────────────────────────
+
+/// What a policy change's panic is reported as, within a second.
+async fn reported(state: &RwLock<DaemonState>) -> String {
+    let panics = state.read().await.handler_panics.clone();
+    tokio::time::timeout(Duration::from_secs(1), panics.first())
+        .await
+        .expect("the panic was not reported")
+        .expect_err("`first` ends only with a report")
+}
+
+/// A change that panics after the sidecar is written and the ledger changed,
+/// with its caller waiting: the caller is told it was interrupted, and the
+/// panic is reported to the supervisor, which ends the daemon
+/// (`supervision_tests`). The test runtime is current-thread, so the mutant
+/// reaches the change's own task.
+#[tokio::test]
+async fn a_policy_change_that_panics_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = daemon(&dir.path().join("dynamic_peers.toml"), Arc::new(OsDisk));
+    let changed = {
+        let _panics =
+            super::super::mutants::activate(super::super::mutants::Mutant::PolicyChangePanics);
+        call(&state, Direction::Export, Reject).await
+    };
+    assert!(
+        matches!(&changed, Err(PolicyChangeError::Interrupted(why)) if why.contains("injected")),
+        "{changed:?}"
+    );
+    let report = reported(&state).await;
+    assert!(report.starts_with("policy change (export"), "{report}");
+    assert!(report.contains(PEER), "{report}");
+    assert!(
+        report.contains("injected panic in a policy change (#528)"),
+        "{report}"
+    );
+}
+
+/// The same with the caller gone before the change runs: no one awaits the
+/// task, and the panic is still reported. Before #528 a `JoinError` was the
+/// only trace of it, and only a caller that was still waiting saw that.
+#[tokio::test]
+async fn a_policy_change_that_panics_after_its_caller_left_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = daemon(&dir.path().join("dynamic_peers.toml"), Arc::new(OsDisk));
+    let _panics =
+        super::super::mutants::activate(super::super::mutants::Mutant::PolicyChangePanics);
+    let mut abandoned = Box::pin(call(&state, Direction::Export, Reject));
+    // One poll takes the call to its task, which it then waits for.
+    assert!(futures::poll!(&mut abandoned).is_pending());
+    drop(abandoned);
+    let report = reported(&state).await;
+    assert!(
+        report.contains("injected panic in a policy change (#528)"),
+        "{report}"
+    );
+}
+
+/// Control: a change that does not panic reports nothing.
+#[tokio::test]
+async fn a_policy_change_that_finishes_reports_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = daemon(&dir.path().join("dynamic_peers.toml"), Arc::new(OsDisk));
+    call(&state, Direction::Export, Reject).await.unwrap();
+    assert_eq!(state.read().await.handler_panics.reported(), None);
+}
