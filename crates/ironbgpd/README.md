@@ -487,7 +487,8 @@ curl -s http://127.0.0.1:9180/readyz
   [route journal](#the-route-journal) cannot be used. Binding the default BGP port `179` needs
   `CAP_NET_BIND_SERVICE` on Linux.
 - `/livez` answers 200 until the daemon loses something it cannot run without, at which
-  point it exits with status 1.
+  point it exits with status 1. A management call whose handler panics counts as such a
+  loss (`management_handler_panicked`, ADR-087): what it was changing may be half-changed.
 - `/readyz` answers 200 once startup is complete, while the event loop is making
   progress and every requirement is met. It does not wait for peers to be Established,
   or for originated routes to have been replayed, also while `replay_timeout` holds

@@ -68,6 +68,11 @@ the next start removes them). Run it under systemd with
 | `replay_incomplete` | degraded | the replay timeout started the sessions and the controller has not called `CompleteReplay` since: [End-of-RIB](../glossary.md#end-of-rib) is withheld (ADR-062) | [Restart and persistence](../how/restart.md) |
 | `originated_store_corrupt`, `originated_store_unusable`, `originated_store_failed` | degraded | with `forwarding_state_after_crash`, the originated-route store was damaged, could not be read or removed, or a write to it failed; this start (or, for `_failed`, the next) clears the Forwarding State bit (ADR-073) | [Restart and persistence](../how/restart.md) |
 
+A management call whose handler panics ends the process too (exit 1,
+`management_handler_panicked`): what it was changing may be half-changed. The
+ERROR line names the RPC and the panic, and
+`ironbgpd_task_failures_total{task="management_handler"}` counts it (ADR-087).
+
 Startup failures (exit 1, never ready) are coded
 `management_server_bind_failed`, `health_listener_bind_failed`,
 `no_bgp_listener`, `fib_writer_unavailable` and `fib_journal_unusable`.
