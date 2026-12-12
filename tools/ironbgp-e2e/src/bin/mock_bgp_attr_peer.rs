@@ -138,21 +138,37 @@ async fn do_handshake(stream: TcpStream) -> Framed<TcpStream, BgpCodec> {
     framed
 }
 
-/// The next message from ironbgpd, sending a KEEPALIVE every 3 s (a third of
-/// the hold time this mock advertises, RFC 4271 §4.4) while it waits, so a
-/// slow route never lets ironbgpd's hold timer expire this session. A
-/// KEEPALIVE that cannot be sent ends the wait as a closed connection.
-async fn next_keeping_alive(
-    framed: &mut Framed<TcpStream, BgpCodec>,
-) -> Option<Result<BgpMessage, <BgpCodec as tokio_util::codec::Decoder>::Error>> {
+/// How often an observer sends a KEEPALIVE: a third of the hold time this
+/// mock advertises (RFC 4271 §4.4).
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// The KEEPALIVE schedule of one session, kept for the session's whole life:
+/// receiving a message does not move it, so a peer that sends more often than
+/// [`KEEPALIVE_INTERVAL`] cannot postpone this side's KEEPALIVEs.
+fn keepalive_schedule() -> tokio::time::Interval {
     let mut tick = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(3),
-        Duration::from_secs(3),
+        tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
+        KEEPALIVE_INTERVAL,
     );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
+}
+
+/// The next message from ironbgpd, sending a KEEPALIVE whenever `schedule`
+/// is due while it waits, so a slow route never lets ironbgpd's hold timer
+/// expire this session. A KEEPALIVE that cannot be sent ends the wait as a
+/// closed connection.
+async fn next_keeping_alive<S, E>(
+    framed: &mut S,
+    schedule: &mut tokio::time::Interval,
+) -> Option<Result<BgpMessage, E>>
+where
+    S: futures::Stream<Item = Result<BgpMessage, E>> + futures::Sink<BgpMessage> + Unpin,
+{
     loop {
         tokio::select! {
             message = framed.next() => return message,
-            _ = tick.tick() => {
+            _ = schedule.tick() => {
                 if framed.send(BgpMessage::Keepalive).await.is_err() {
                     return None;
                 }
@@ -277,9 +293,10 @@ fn unknown_transitive_partial_clear_frame() -> Vec<u8> {
 
 async fn observer(stream: TcpStream) {
     let mut framed = do_handshake(stream).await;
+    let mut schedule = keepalive_schedule();
 
     loop {
-        match next_keeping_alive(&mut framed).await {
+        match next_keeping_alive(&mut framed, &mut schedule).await {
             Some(Ok(BgpMessage::Update(update))) => {
                 if !update
                     .announced
@@ -416,10 +433,11 @@ async fn unimplemented_family_source(stream: TcpStream) {
 
 async fn unimplemented_family_observer(stream: TcpStream) {
     let mut framed = do_handshake(stream).await;
+    let mut schedule = keepalive_schedule();
     let mut mixed = false;
     let mut later = false;
     while !(mixed && later) {
-        match next_keeping_alive(&mut framed).await {
+        match next_keeping_alive(&mut framed, &mut schedule).await {
             Some(Ok(BgpMessage::Update(update))) => {
                 for nlri in &update.announced {
                     let text = nlri.to_string();
@@ -433,4 +451,90 @@ async fn unimplemented_family_observer(stream: TcpStream) {
     }
     println!("SCENARIO_OUTCOME: unimplemented_family mixed_prefix={mixed} later_prefix={later}");
     hold_forever(framed).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// A peer for [`next_keeping_alive`]: yields the messages of `incoming`
+    /// and records when each message is sent to it.
+    struct Peer {
+        incoming: futures::channel::mpsc::UnboundedReceiver<Result<BgpMessage, ()>>,
+        sent: Vec<tokio::time::Instant>,
+    }
+
+    impl futures::Stream for Peer {
+        type Item = Result<BgpMessage, ()>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Pin::new(&mut self.incoming).poll_next(cx)
+        }
+    }
+
+    impl futures::Sink<BgpMessage> for Peer {
+        type Error = ();
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn start_send(mut self: Pin<&mut Self>, _: BgpMessage) -> Result<(), ()> {
+            self.sent.push(tokio::time::Instant::now());
+            Ok(())
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A peer that sends a message every 2.9 s, more often than
+    /// [`KEEPALIVE_INTERVAL`], must not postpone the observer's KEEPALIVEs:
+    /// over 60 s of waiting, the observer sends one at least every 3 s.
+    /// With a fresh timer per wait (the bug Codex found) it sends none.
+    #[tokio::test(start_paused = true)]
+    async fn a_chatty_peer_does_not_postpone_keepalives() {
+        let (tx, incoming) = futures::channel::mpsc::unbounded();
+        let mut peer = Peer {
+            incoming,
+            sent: Vec::new(),
+        };
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(2900)).await;
+                if tx.unbounded_send(Ok(BgpMessage::Keepalive)).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut schedule = keepalive_schedule();
+        while start.elapsed() < Duration::from_secs(60) {
+            let message = next_keeping_alive(&mut peer, &mut schedule).await;
+            assert!(matches!(message, Some(Ok(BgpMessage::Keepalive))));
+        }
+        let mut last = start;
+        for at in &peer.sent {
+            assert!(
+                *at - last <= KEEPALIVE_INTERVAL,
+                "a gap of {:?}",
+                *at - last
+            );
+            last = *at;
+        }
+        assert!(
+            tokio::time::Instant::now() - last <= KEEPALIVE_INTERVAL,
+            "sent {} KEEPALIVEs in 60 s, the last at {:?}",
+            peer.sent.len(),
+            last - start
+        );
+        assert!(
+            peer.sent.len() >= 19,
+            "{} KEEPALIVEs in 60 s",
+            peer.sent.len()
+        );
+    }
 }
