@@ -35,6 +35,13 @@
 //   other than MP_UNREACH_NLRI and no reachable NLRI is a session reset for
 //   any error other than attribute discard.
 //
+// - RFC 4760 §7, RFC 7606 §5.3 / §7.11: what makes an MP attribute's next hop
+//   or NLRI incorrect depends on its AFI/SAFI. For a family whose encoding is
+//   not implemented (anything but AFI 1 / 2 with SAFI 1 / 2) there is nothing
+//   to judge them against, so a well-framed, well-flagged one is kept as its
+//   family and never becomes an error: the daemon discards and counts it
+//   (ADR-057).
+//
 // An UPDATE that decodes clean must decode again, equal, from its own
 // encoding at the same width (RFC 4271 §5: attributes pass along unchanged).
 
@@ -135,6 +142,16 @@ struct Expect {
     /// The first instance of each attribute whose value this file can state
     /// exactly: (type code, value), for a clean decode to hold.
     values: Vec<(u8, Vec<u8>)>,
+    /// A well-framed, well-flagged `MP_REACH_NLRI` / `MP_UNREACH_NLRI` of a
+    /// family whose encoding is not implemented: (type code, AFI, SAFI,
+    /// value). It must be kept as that family whatever else is wrong.
+    other_family: Vec<(u8, u16, u8, Vec<u8>)>,
+}
+
+/// RFC 4760 §5 and RFC 2545: the families whose next-hop and NLRI encodings
+/// the decoder implements.
+fn implemented_family(afi: u16, safi: u8) -> bool {
+    matches!(afi, 1 | 2) && matches!(safi, 1 | 2)
 }
 
 impl Expect {
@@ -320,6 +337,16 @@ fn oracle(body: &[u8], width: AsnWidth, peer: PeerType) -> Expect {
             // §4: a syntax error. Never kept.
             e.absent.push(t);
         }
+        if matches!(t, MP_REACH | MP_UNREACH) && len >= 3 {
+            let afi = u16::from_be_bytes([a.value[0], a.value[1]]);
+            let safi = a.value[2];
+            // RFC 4760 §3: AFI, SAFI, next-hop length, next hop, Reserved.
+            let framed = t == MP_UNREACH
+                || (len >= 5 && 5 + usize::from(a.value[3]) <= len);
+            if framed && !implemented_family(afi, safi) {
+                e.other_family.push((t, afi, safi, a.value.to_vec()));
+            }
+        }
         let malformed_withdraw = match t {
             ORIGIN => len != 1 || a.value[0] > 2,
             NEXT_HOP | MED | LOCAL_PREF | ORIGINATOR_ID | OTC => len != 4,
@@ -494,6 +521,45 @@ fn check(body: &[u8], width: AsnWidth, peer: PeerType) {
         );
     }
 
+    // RFC 4760 §7: an attribute of a family not implemented is kept as that
+    // family, and is not itself an error of any kind.
+    for (t, afi, safi, value) in &e.other_family {
+        let kept = update.attributes.iter().any(|a| match (a, *t) {
+            (PathAttribute::MpReachNlriUndecoded(mp), MP_REACH) => {
+                mp.afi_safi.afi.as_u16() == *afi
+                    && mp.afi_safi.safi.as_u8() == *safi
+                    && mp.value == *value
+            }
+            (PathAttribute::MpUnreachNlri(mp), MP_UNREACH) => {
+                mp.afi_safi.afi.as_u16() == *afi
+                    && mp.afi_safi.safi.as_u8() == *safi
+                    && mp.prefixes.is_empty()
+            }
+            _ => false,
+        });
+        assert!(
+            kept,
+            "attribute {t} of AFI {afi} SAFI {safi} was not kept as its family; {}",
+            ctx()
+        );
+    }
+    // With nothing else the oracle requires, and every MP attribute of such a
+    // family, the decoder has no reason to reset the session.
+    let mp_framed = e
+        .framed
+        .iter()
+        .filter(|&&t| matches!(t, MP_REACH | MP_UNREACH))
+        .count();
+    if e.at_least.is_none() && mp_framed > 0 && mp_framed == e.other_family.len() {
+        assert_ne!(
+            approach,
+            Some(Approach::Reset),
+            "an attribute of a family not implemented reset the session: {:?}; {}",
+            malformed.as_ref().map(|m| &m.errors),
+            ctx()
+        );
+    }
+
     // §3(g): one instance of each attribute at most.
     let mut seen = [false; 256];
     for a in &update.attributes {
@@ -550,7 +616,11 @@ fn check(body: &[u8], width: AsnWidth, peer: PeerType) {
             || update
                 .attributes
                 .iter()
-                .any(|a| matches!(a, PathAttribute::MpReachNlri(r) if !r.prefixes.is_empty()));
+                .any(|a| match a {
+                    PathAttribute::MpReachNlri(r) => !r.prefixes.is_empty(),
+                    PathAttribute::MpReachNlriUndecoded(r) => r.has_nlri(),
+                    _ => false,
+                });
         let raw_mp_reach = e.framed.contains(&MP_REACH);
         let other_than_unreach = e.framed.iter().any(|&t| t != MP_UNREACH);
         let recovery = UpdateRecovery::classify(m.clone());

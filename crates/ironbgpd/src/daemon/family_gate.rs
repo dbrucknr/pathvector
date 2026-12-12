@@ -183,9 +183,13 @@ impl WireShape {
     pub(crate) fn of(msg: &UpdateMessage) -> Self {
         Self {
             reachable_nlri: !msg.announced.is_empty()
-                || msg.attributes.iter().any(
-                    |a| matches!(a, PathAttribute::MpReachNlri(mp) if !mp.prefixes.is_empty()),
-                ),
+                || msg.attributes.iter().any(|a| match a {
+                    PathAttribute::MpReachNlri(mp) => !mp.prefixes.is_empty(),
+                    // NLRI of a family whose encoding is not implemented: on
+                    // the wire it is reachable NLRI, though none is read.
+                    PathAttribute::MpReachNlriUndecoded(mp) => mp.has_nlri(),
+                    _ => false,
+                }),
             non_unreach_attr: msg
                 .attributes
                 .iter()
@@ -209,6 +213,7 @@ pub(crate) fn split(
     if mutant(Mutant::MixedUpdateDropped) {
         let all_negotiated = msg.attributes.iter().all(|a| match a {
             PathAttribute::MpReachNlri(m) => negotiated.permits(m.afi_safi),
+            PathAttribute::MpReachNlriUndecoded(m) => negotiated.permits(m.afi_safi),
             PathAttribute::MpUnreachNlri(m) => negotiated.permits(m.afi_safi),
             _ => true,
         }) && (negotiated.permits(AfiSafi::IPV4_UNICAST)
@@ -219,7 +224,9 @@ pub(crate) fn split(
             msg.attributes.retain(|a| {
                 !matches!(
                     a,
-                    PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
+                    PathAttribute::MpReachNlri(_)
+                        | PathAttribute::MpReachNlriUndecoded(_)
+                        | PathAttribute::MpUnreachNlri(_)
                 )
             });
             return (msg, discarded);
@@ -244,6 +251,10 @@ pub(crate) fn split(
     msg.attributes.retain(|a| {
         let (family, kind, prefixes) = match a {
             PathAttribute::MpReachNlri(m) => (m.afi_safi, Kind::Announcement, m.prefixes.len()),
+            // A family whose encoding is not implemented is never negotiated
+            // (this speaker's OPEN does not list it); its prefixes are not
+            // read, so none are counted.
+            PathAttribute::MpReachNlriUndecoded(m) => (m.afi_safi, Kind::Announcement, 0),
             PathAttribute::MpUnreachNlri(m) => (m.afi_safi, Kind::Withdrawal, m.prefixes.len()),
             _ => return true,
         };
@@ -345,6 +356,7 @@ pub(crate) fn report(log: &mut DiscardLog, peer: IpAddr, discards: &[Discard], n
             LogLine::First => tracing::warn!(
                 %peer,
                 afi_safi = %d.family,
+                reason = "family not negotiated",
                 kind = d.kind.as_str(),
                 prefixes = d.prefixes,
                 "discarding routes for an address family this session did not negotiate \
@@ -355,6 +367,8 @@ pub(crate) fn report(log: &mut DiscardLog, peer: IpAddr, discards: &[Discard], n
             LogLine::Summary { parts, prefixes } => tracing::warn!(
                 %peer,
                 family = family.as_str(),
+                last_afi_safi = %d.family,
+                reason = "family not negotiated",
                 parts,
                 prefixes,
                 "still discarding routes for an address family this session did not \

@@ -349,9 +349,12 @@ impl<'a> Attributes<'a> {
                 PathAttribute::AsPath(p) => attrs.as_path = p.clone(),
                 PathAttribute::LocalPref(v) => attrs.local_pref = Some(*v),
                 PathAttribute::Med(v) => attrs.med = Some(*v),
-                // Carried as the route's next hop or its prefixes.
+                // Carried as the route's next hop or its prefixes. An
+                // undecoded `MP_REACH_NLRI` (a family whose encoding is not
+                // implemented) carries no prefix this station can read.
                 PathAttribute::NextHop(_)
                 | PathAttribute::MpReachNlri(_)
+                | PathAttribute::MpReachNlriUndecoded(_)
                 | PathAttribute::MpUnreachNlri(_) => {}
                 other => attrs.rest.push(other),
             }
@@ -407,6 +410,7 @@ impl<'a> Attributes<'a> {
                 | PathAttribute::LocalPref(_)
                 | PathAttribute::Med(_)
                 | PathAttribute::MpReachNlri(_)
+                | PathAttribute::MpReachNlriUndecoded(_)
                 | PathAttribute::MpUnreachNlri(_)
                 | PathAttribute::As4Path(_)
                 | PathAttribute::As4Aggregator { .. } => b,

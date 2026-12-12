@@ -33,7 +33,7 @@
 
 #![allow(clippy::doc_markdown)] // quoted RFC prose, not identifiers
 
-use ironbgp_types::Nlri;
+use ironbgp_types::{Afi, AfiSafi, Nlri, Safi};
 
 use super::{
     AttributeErrorPolicy, BgpMessage, MalformedUpdate, NotificationError, NotificationMessage,
@@ -373,32 +373,279 @@ fn correct_mp_attributes_are_accepted() {
     }
 }
 
-/// A family whose next hop and NLRI encodings this speaker does not implement
-/// (here VPN-IPv4, SAFI 128, and L2VPN EVPN) is never installed, so there is
-/// nothing a reset would protect: RFC 4760 §7 asks that its routes be deleted
-/// and ignored, and none are held. Its next hop is not judged against another
-/// family's, and the session stays up.
+// ── A family whose encoding is not implemented (audit 2026-12-12 F1) ──────
+//
+// RFC 4760 §7, for an *incorrect* MP attribute: "the speaker MUST delete all
+// the BGP routes received from that neighbor whose AFI/SAFI is the same as
+// the one carried in the incorrect MP_REACH_NLRI or MP_UNREACH_NLRI
+// attribute. For the duration of the BGP session over which the UPDATE
+// message was received, the speaker then SHOULD ignore all the subsequent
+// routes with that AFI/SAFI received over that session." Its consequences are
+// scoped to the one family.
+//
+// RFC 7606 §5.3 judges an NLRI length "inconsistent with the given
+// AFI/SAFI", and §7.11 a next-hop length "inconsistent with that which was
+// expected ... for the Address Family Identifier and Subsequent Address
+// Family Identifier fields": both need the family's own encoding. A speaker
+// that does not implement the family has nothing to judge them by, so a
+// well-framed attribute of such a family is not a path attribute error, and
+// RFC 7606 §5.2 ("if any path attribute errors are encountered") does not
+// apply to it. ADR-057: an MP attribute of a family the session did not
+// negotiate "changes nothing and is counted; the negotiated part of a mixed
+// UPDATE is applied; no reset or treat-as-withdraw for this alone".
+//
+// So: the attribute is kept as its family (for the daemon to discard and
+// count), the rest of the UPDATE is a clean UPDATE, and the session stays up.
+
+/// L2VPN EVPN (RFC 7432): AFI 25, SAFI 70.
+const AFI_L2VPN: u8 = 25;
+const SAFI_EVPN: u8 = 70;
+/// VPN-IPv4 / VPN-IPv6 (RFC 4364, RFC 4659): SAFI 128.
+const SAFI_VPN: u8 = 128;
+/// Labelled unicast (RFC 8277): SAFI 4.
+const SAFI_LABELLED: u8 = 4;
+
+/// Families whose encodings this speaker does not implement, each with a
+/// next hop and an NLRI well formed for that family.
+fn unimplemented_cases() -> Vec<(&'static str, u8, u8, usize, Vec<u8>)> {
+    // VPN-IPv4 NLRI (RFC 4364 §4.3.4, RFC 8277 §2): length in bits, label
+    // (3), RD (8), prefix. 24 + 64 + 24 = 112 bits for 198.51.100.0/24.
+    let mut vpn_v4 = vec![112, 0, 0x01, 0x01];
+    vpn_v4.extend_from_slice(&[0, 0, 0xFB, 0xF0, 0, 0, 0, 1]); // RD 0:64496:1
+    vpn_v4.extend_from_slice(&[198, 51, 100]);
+    // Labelled IPv4 (RFC 8277 §2): label (3) then 203.0.113.0/24: 48 bits.
+    let labelled = vec![48, 0, 0x01, 0x01, 203, 0, 113];
+    // EVPN route type 3 (RFC 7432 §7.3): type, length, RD, Ethernet Tag,
+    // IP Address Length 32, originating router 192.0.2.1.
+    let mut evpn = vec![3, 17];
+    evpn.extend_from_slice(&[0, 0, 0xFB, 0xF0, 0, 0, 0, 1]);
+    evpn.extend_from_slice(&[0, 0, 0, 0, 32, 192, 0, 2, 1]);
+    vec![
+        // RFC 4364 §4.3.2: an RD of zero then the IPv4 address: 12 octets.
+        ("VPN-IPv4", AFI_IPV4, SAFI_VPN, 12, vpn_v4.clone()),
+        // RFC 4659 §3.2.1.1: an RD of zero then the IPv6 address: 24 octets.
+        ("VPN-IPv6", AFI_IPV6, SAFI_VPN, 24, vpn_v4),
+        ("labelled IPv4", AFI_IPV4, SAFI_LABELLED, 4, labelled),
+        ("L2VPN EVPN", AFI_L2VPN, SAFI_EVPN, 4, evpn),
+        // An AFI no RFC assigns, with an arbitrary next hop.
+        ("AFI 3 SAFI 1", 3, SAFI_UNICAST, 7, vec![1, 2, 3]),
+    ]
+}
+
+/// What a decoded attribute of a family not implemented must be: kept as its
+/// family, `MP_REACH_NLRI` with its value as received, `MP_UNREACH_NLRI` with
+/// no prefix read.
+#[track_caller]
+fn assert_kept_as_family(
+    case: &str,
+    attrs: &[PathAttribute],
+    reach: bool,
+    afi: u8,
+    safi: u8,
+    value: &[u8],
+) {
+    let family = AfiSafi::new(Afi::new(u16::from(afi)), Safi::new(safi));
+    let kept = attrs.iter().any(|a| match a {
+        PathAttribute::MpReachNlriUndecoded(mp) => {
+            reach && mp.afi_safi == family && mp.value == value
+        }
+        PathAttribute::MpUnreachNlri(mp) => {
+            !reach && mp.afi_safi == family && mp.prefixes.is_empty()
+        }
+        _ => false,
+    });
+    assert!(kept, "{case}: not kept as its family: {attrs:?}");
+}
+
+/// The regression for F1, shape 2: next to classic IPv4 NLRI, the UPDATE is
+/// a clean UPDATE. The IPv4 route is announced with its attributes, not
+/// withdrawn, and the attribute of the other family is kept as that family.
 #[test]
-fn an_unimplemented_family_does_not_reset_the_session() {
-    for (afi, safi, nh_len) in [(1, 128, 12), (25, 70, 4), (1, 4, 4)] {
-        // A labelled NLRI: a length of 112 bits is longer than an IPv4 prefix.
-        let nlri = [112, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 10, 0, 0];
-        let reach = attr(
+fn rfc4760_7_an_unimplemented_family_leaves_the_classic_routes_announced() {
+    let classic: Nlri<std::net::Ipv4Addr> = "198.51.100.0/24".parse().unwrap();
+    for (name, afi, safi, nh_len, nlri) in unimplemented_cases() {
+        for reach in [true, false] {
+            let value = if reach {
+                reach_value(afi, safi, &next_hop(nh_len), &nlri)
+            } else {
+                unreach_value(afi, safi, &nlri)
+            };
+            let attribute = attr(OPTIONAL, if reach { MP_REACH } else { MP_UNREACH }, &value);
+            let (_, bytes) = &shapes(&attribute)[1];
+            let case = format!("{name}, {}", if reach { "MP_REACH" } else { "MP_UNREACH" });
+            let BgpMessage::Update(u) = BgpMessage::decode(bytes).unwrap() else {
+                panic!(
+                    "{case}: not a clean UPDATE: {:?}",
+                    BgpMessage::decode(bytes)
+                );
+            };
+            assert_eq!(u.announced, vec![classic], "{case}");
+            assert!(u.withdrawn.is_empty(), "{case}");
+            assert!(
+                u.attributes
+                    .iter()
+                    .any(|a| matches!(a, PathAttribute::Origin(_))),
+                "{case}"
+            );
+            assert!(
+                u.attributes
+                    .iter()
+                    .any(|a| matches!(a, PathAttribute::AsPath(_))),
+                "{case}"
+            );
+            assert!(
+                u.attributes
+                    .iter()
+                    .any(|a| matches!(a, PathAttribute::NextHop(_))),
+                "{case}"
+            );
+            assert_kept_as_family(&case, &u.attributes, reach, afi, safi, &value);
+        }
+    }
+}
+
+/// The regression for F1, shape 1: the usual shape of such an UPDATE, the MP
+/// attribute with ORIGIN and AS_PATH and no classic NLRI. It is a clean
+/// UPDATE, so neither RFC 7606 §5.2 (which needs a path attribute error) nor
+/// any other recovery applies, and the session stays up.
+#[test]
+fn rfc4760_7_an_unimplemented_family_alone_is_not_an_error() {
+    for (name, afi, safi, nh_len, nlri) in unimplemented_cases() {
+        for reach in [true, false] {
+            let value = if reach {
+                reach_value(afi, safi, &next_hop(nh_len), &nlri)
+            } else {
+                unreach_value(afi, safi, &nlri)
+            };
+            let attribute = attr(OPTIONAL, if reach { MP_REACH } else { MP_UNREACH }, &value);
+            let (_, bytes) = &shapes(&attribute)[0];
+            let case = format!("{name}, {}", if reach { "MP_REACH" } else { "MP_UNREACH" });
+            let msg = BgpMessage::decode(bytes).unwrap();
+            let BgpMessage::Update(u) = &msg else {
+                // Report what recovery would have done, as the audit probe did.
+                let reset = matches!(&msg, BgpMessage::MalformedUpdate(m)
+                    if UpdateRecovery::classify(m.clone()).is_session_reset());
+                panic!("{case}: not a clean UPDATE (session reset: {reset}): {msg:?}");
+            };
+            assert!(
+                u.attributes
+                    .iter()
+                    .any(|a| matches!(a, PathAttribute::Origin(_))),
+                "{case}"
+            );
+            assert!(
+                u.attributes
+                    .iter()
+                    .any(|a| matches!(a, PathAttribute::AsPath(_))),
+                "{case}"
+            );
+            assert_kept_as_family(&case, &u.attributes, reach, afi, safi, &value);
+        }
+    }
+}
+
+/// An undecoded attribute encodes back to the octets received, so nothing
+/// built from a received UPDATE can send a different one.
+#[test]
+fn an_undecoded_mp_reach_encodes_as_received() {
+    for (name, afi, safi, nh_len, nlri) in unimplemented_cases() {
+        let attribute = attr(
             OPTIONAL,
             MP_REACH,
             &reach_value(afi, safi, &next_hop(nh_len), &nlri),
         );
-        let unreach = attr(OPTIONAL, MP_UNREACH, &unreach_value(afi, safi, &nlri));
-        for attribute in [reach, unreach] {
-            let mut attrs = attribute.clone();
-            attrs.extend_from_slice(&ORIGIN_IGP);
-            attrs.extend_from_slice(&AS_PATH);
-            attrs.extend_from_slice(&NEXT_HOP);
-            let bytes = frame(&attrs, &CLASSIC_NLRI);
-            let msg = BgpMessage::decode(&bytes).unwrap();
-            let session_reset = matches!(&msg, BgpMessage::MalformedUpdate(m) if m.session_reset);
-            assert!(!session_reset, "AFI {afi} SAFI {safi}: {msg:?}");
-        }
+        let (_, bytes) = &shapes(&attribute)[1];
+        let msg = BgpMessage::decode(bytes).unwrap();
+        assert_eq!(&msg.encode(), bytes, "{name}");
+    }
+}
+
+/// RFC 7606 §3(j): with a treat-as-withdraw error elsewhere, the NLRI of the
+/// unimplemented family cannot be withdrawn as parsed; §3(j) then allows the
+/// "AFI/SAFI disable" approach instead of a reset, and this speaker never
+/// accepts that family at all. So a malformed ORIGIN next to an EVPN
+/// MP_REACH_NLRI that carries NLRI is a treat-as-withdraw, not a reset.
+///
+/// The contrast: the same MP_REACH_NLRI with no NLRI, so that the UPDATE
+/// "doesn't encode any reachable NLRI" (§5.2), is a reset.
+#[test]
+fn rfc7606_3_j_a_withdraw_error_beside_an_unimplemented_family() {
+    let bad_origin = [0x40, 0x01, 0x01, 0x07]; // §7.1: an undefined value
+    let (_, _, _, _, evpn) = unimplemented_cases().remove(3);
+    for (nlri, resets) in [(evpn, false), (Vec::new(), true)] {
+        let mut attrs = attr(
+            OPTIONAL,
+            MP_REACH,
+            &reach_value(AFI_L2VPN, SAFI_EVPN, &next_hop(4), &nlri),
+        );
+        attrs.extend_from_slice(&bad_origin);
+        attrs.extend_from_slice(&AS_PATH);
+        let m = decode_malformed(&frame(&attrs, &[]));
+        assert!(m.treat_as_withdraw && !m.session_reset, "{m:?}");
+        let recovery = UpdateRecovery::classify(m);
+        assert_eq!(
+            recovery.is_session_reset(),
+            resets,
+            "NLRI {nlri:02x?}: {recovery:?}"
+        );
+    }
+}
+
+/// The framing and flags are the same for every family (RFC 4760 §3, §4;
+/// RFC 7606 §5.3), so an attribute of an unimplemented family that breaks
+/// them is still incorrect and still resets the session.
+#[test]
+fn an_unimplemented_family_with_broken_framing_still_resets() {
+    // The next-hop length runs past the attribute.
+    let mut overrun = vec![0, AFI_L2VPN, SAFI_EVPN, 40];
+    overrun.extend_from_slice(&[0; 8]);
+    assert_resets(
+        "EVPN next hop overruns",
+        &attr(OPTIONAL, MP_REACH, &overrun),
+    );
+    // No Reserved octet.
+    let no_reserved = [0, AFI_L2VPN, SAFI_EVPN, 4, 192, 0, 2, 1];
+    assert_resets(
+        "EVPN without Reserved",
+        &attr(OPTIONAL, MP_REACH, &no_reserved),
+    );
+    // Shorter than 3 octets.
+    assert_resets(
+        "MP_UNREACH of 2 octets",
+        &attr(OPTIONAL, MP_UNREACH, &[0, AFI_L2VPN]),
+    );
+    // Flags: transitive (§5.3, "inconsistent with those specified").
+    let value = reach_value(AFI_L2VPN, SAFI_EVPN, &next_hop(4), &[]);
+    assert_resets("EVPN with transitive flags", &attr(0xC0, MP_REACH, &value));
+}
+
+/// Negative case: an implemented family that is malformed is still incorrect
+/// (RFC 7606 §5.3) and still resets the session when an unimplemented one
+/// sits beside it.
+#[test]
+fn a_malformed_implemented_family_beside_an_unimplemented_one_still_resets() {
+    let mut bad_v6 = V6_PREFIX.to_vec();
+    bad_v6.push(129); // §5.3: longer than an IPv6 prefix
+    let broken = attr(
+        OPTIONAL,
+        MP_UNREACH,
+        &unreach_value(AFI_IPV6, SAFI_UNICAST, &bad_v6),
+    );
+    let (_, _, _, _, evpn) = unimplemented_cases().remove(3);
+    let evpn = attr(
+        OPTIONAL,
+        MP_REACH,
+        &reach_value(AFI_L2VPN, SAFI_EVPN, &next_hop(4), &evpn),
+    );
+    let mut attrs = evpn;
+    attrs.extend_from_slice(&broken);
+    for (shape, bytes) in shapes(&attrs) {
+        let recovery = UpdateRecovery::classify(decode_malformed(&bytes));
+        assert_eq!(
+            recovery.notification(),
+            Some(&optional_attribute_error(&broken)),
+            "{shape}"
+        );
     }
 }
 
@@ -458,6 +705,69 @@ proptest::proptest! {
                 }
                 other => proptest::prop_assert!(false, "{other:?}"),
             }
+        }
+    }
+}
+
+proptest::proptest! {
+    /// RFC 4760 §7 / RFC 7606 §5.3, §7.11 over the whole space of families
+    /// this speaker does not implement: whatever the AFI, SAFI, next-hop
+    /// length and NLRI octets, the session is reset only when the framing
+    /// common to every family is broken (§5.3: under 5 / 3 octets; a next hop
+    /// that overruns the attribute). Otherwise the UPDATE is clean, the
+    /// classic route stays announced and the attribute is kept as its family.
+    #[test]
+    fn rfc4760_7_an_unimplemented_family_never_resets_unless_misframed(
+        reach in proptest::bool::ANY,
+        afi in proptest::num::u16::ANY,
+        safi in proptest::num::u8::ANY,
+        nh_len in proptest::num::u8::ANY,
+        tail in proptest::collection::vec(proptest::num::u8::ANY, 0..80),
+        with_classic in proptest::bool::ANY,
+    ) {
+        proptest::prop_assume!(!(matches!(afi, 1 | 2) && matches!(safi, 1 | 2)));
+        let [afi_hi, afi_lo] = afi.to_be_bytes();
+        let mut value = vec![afi_hi, afi_lo, safi];
+        if reach {
+            value.push(nh_len);
+        }
+        value.extend_from_slice(&tail);
+        // RFC 4760 §3: AFI 2, SAFI 1, length 1, next hop, Reserved 1.
+        let framed = if reach {
+            value.len() >= 5 + usize::from(nh_len)
+        } else {
+            true
+        };
+        let type_code = if reach { MP_REACH } else { MP_UNREACH };
+        let attribute = attr(OPTIONAL, type_code, &value);
+        let (_, bytes) = &shapes(&attribute)[usize::from(with_classic)];
+        let msg = BgpMessage::decode(bytes).unwrap();
+        if framed {
+            let BgpMessage::Update(u) = &msg else {
+                return Err(proptest::test_runner::TestCaseError::fail(format!("{msg:?}")));
+            };
+            proptest::prop_assert_eq!(u.announced.len(), usize::from(with_classic));
+            let family = AfiSafi::new(Afi::new(afi), Safi::new(safi));
+            let kept = u.attributes.iter().any(|a| match a {
+                PathAttribute::MpReachNlriUndecoded(mp) => mp.afi_safi == family && mp.value == value,
+                PathAttribute::MpUnreachNlri(mp) => mp.afi_safi == family && mp.prefixes.is_empty(),
+                _ => false,
+            });
+            proptest::prop_assert!(kept, "{:?}", u.attributes);
+            // An undecoded MP_REACH_NLRI encodes back to what was received.
+            // (An MP_UNREACH_NLRI of such a family keeps only its family.)
+            if reach {
+                proptest::prop_assert_eq!(&msg.encode(), bytes);
+            }
+        } else {
+            let BgpMessage::MalformedUpdate(m) = msg else {
+                return Err(proptest::test_runner::TestCaseError::fail("misframed, yet clean"));
+            };
+            let recovery = UpdateRecovery::classify(m);
+            proptest::prop_assert_eq!(
+                recovery.notification(),
+                Some(&optional_attribute_error(&attribute))
+            );
         }
     }
 }

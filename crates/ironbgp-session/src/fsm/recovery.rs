@@ -169,10 +169,16 @@ const ATTR_MP_UNREACH_NLRI: u8 = 15;
 /// `false` for both.
 fn is_nlri_less_with_attributes(update: &UpdateMessage, errors: &[AttributeDecodeError]) -> bool {
     let has_reachable_nlri = !update.announced.is_empty()
-        || update
-            .attributes
-            .iter()
-            .any(|a| matches!(a, PathAttribute::MpReachNlri(mp) if !mp.prefixes.is_empty()));
+        || update.attributes.iter().any(|a| match a {
+            PathAttribute::MpReachNlri(mp) => !mp.prefixes.is_empty(),
+            // A family whose encoding is not implemented: its NLRI are on the
+            // wire, so the UPDATE does "encode reachable NLRI" (§5.2). Not
+            // having read them is RFC 7606 §3(j)'s case, and §3(j) allows
+            // "AFI/SAFI disable" for it, which for a family this speaker never
+            // accepts is already in effect (see `mp_attr::is_implemented`).
+            PathAttribute::MpReachNlriUndecoded(mp) => mp.has_nlri(),
+            _ => false,
+        });
     if has_reachable_nlri {
         return false;
     }
@@ -188,8 +194,9 @@ fn is_nlri_less_with_attributes(update: &UpdateMessage, errors: &[AttributeDecod
 /// All announced IPv4 NLRIs are moved into `withdrawn`. Any `MP_REACH_NLRI`
 /// attributes are converted to `MP_UNREACH_NLRI` so that non-IPv4 prefixes are
 /// also withdrawn, and `MP_UNREACH_NLRI` attributes already present are kept:
-/// the withdrawals the UPDATE carries still apply. All other attributes are
-/// dropped. An `MP_UNREACH_NLRI` with no prefixes is dropped too, so the
+/// the withdrawals the UPDATE carries still apply. So is an undecoded
+/// `MP_REACH_NLRI`, for the daemon to discard and count. All other attributes
+/// are dropped. An `MP_UNREACH_NLRI` with no prefixes is dropped too, so the
 /// result cannot be read as an End-of-RIB marker the peer did not send.
 pub(crate) fn make_treat_as_withdraw(update: UpdateMessage) -> UpdateMessage {
     let mut withdrawn = update.withdrawn;
@@ -206,6 +213,11 @@ pub(crate) fn make_treat_as_withdraw(update: UpdateMessage) -> UpdateMessage {
             PathAttribute::MpUnreachNlri(mp) if !mp.prefixes.is_empty() => {
                 Some(PathAttribute::MpUnreachNlri(mp))
             }
+            // Nothing of a family whose encoding is not implemented was ever
+            // installed, so there is nothing to withdraw. It is kept so that
+            // the daemon discards and counts it like any family the session
+            // did not negotiate (ADR-057); it makes the result no End-of-RIB.
+            undecoded @ PathAttribute::MpReachNlriUndecoded(_) => Some(undecoded),
             _ => None,
         })
         .collect();

@@ -162,6 +162,85 @@ async fn a_broken_mp_reach_beside_classic_nlri_resets_the_session() {
     wait_for_routes(&mut daemon, &[]).await;
 }
 
+/// L2VPN EVPN (AFI 25, SAFI 70, RFC 7432 §7.3 route type 3) with a 4-octet
+/// next hop: well formed for its family, which ironbgpd does not implement.
+const MP_REACH_EVPN: [u8; 32] = [
+    0x80, 0x0E, 29, 0x00, 25, 70, 4, 192, 0, 2, 1, 0, 3, 17, 0, 0, 0xFB, 0xF0, 0, 0, 0, 1, 0, 0, 0,
+    0, 32, 192, 0, 2, 1, 0,
+];
+
+/// The value of `ironbgpd_bgp_unnegotiated_family_discarded_total` for this
+/// peer, family `other` and `kind`, or 0 before its first sample.
+async fn other_family_discards(daemon: &Daemon, kind: &str) -> f64 {
+    let text = scrape(LOOPBACK, daemon.metrics_port)
+        .await
+        .expect("the metrics endpoint answers");
+    text.lines()
+        .find(|line| {
+            line.starts_with("ironbgpd_bgp_unnegotiated_family_discarded_total{")
+                && line.contains(&format!("peer=\"{LOOPBACK}\""))
+                && line.contains("family=\"other\"")
+                && line.contains(&format!("kind=\"{kind}\""))
+        })
+        .map_or(0.0, |line| {
+            line.rsplit(' ').next().unwrap().trim().parse().unwrap()
+        })
+}
+
+/// Issue #525 (RFC 4760 §7, ADR-057): an `MP_REACH_NLRI` of a family ironbgpd
+/// does not implement, on a real session. Beside classic NLRI, the IPv4 route
+/// is installed; alone with ORIGIN and AS_PATH (the usual shape), nothing
+/// happens. Both are counted, no NOTIFICATION is sent, and a later UPDATE is
+/// processed on the same session. Before the fix the first was
+/// treat-as-withdraw and the second reset the session (RFC 7606 §5.2).
+#[tokio::test]
+async fn an_unimplemented_family_is_counted_and_the_session_stays_up() {
+    let peer = FakePeer::bind().await;
+    let mut site = Site::new(peer.table("import_default = \"accept\""));
+    site.choose_metrics_port = true;
+    let mut daemon = site.start().await;
+    let mut session = peer.accept_without_graceful_restart().await;
+    send(
+        &mut session,
+        &update_frame(&[&ORIGIN_IGP, &AS_PATH, &NEXT_HOP], &KEPT),
+    )
+    .await;
+    wait_for_routes(&mut daemon, &["198.51.100.0/24"]).await;
+    assert_eq!(other_family_discards(&daemon, "announcement").await, 0.0);
+
+    send(
+        &mut session,
+        &update_frame(
+            &[&MP_REACH_EVPN, &ORIGIN_IGP, &AS_PATH, &NEXT_HOP],
+            &REPLACED,
+        ),
+    )
+    .await;
+    wait_for_routes(&mut daemon, &["198.51.100.0/24", "203.0.113.0/24"]).await;
+    send(
+        &mut session,
+        &update_frame(&[&MP_REACH_EVPN, &ORIGIN_IGP, &AS_PATH], &[]),
+    )
+    .await;
+    // A later UPDATE on the same session is the barrier: the daemon handles a
+    // session's UPDATEs in order, so once it is applied the one before it has
+    // been too. A reset would have ended the session (no Graceful Restart)
+    // and removed every route, and the later one would never arrive.
+    send(
+        &mut session,
+        &update_frame(&[&ORIGIN_IGP, &AS_PATH, &NEXT_HOP], &LATER),
+    )
+    .await;
+    wait_for_routes(
+        &mut daemon,
+        &["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"],
+    )
+    .await;
+    // Read after the barrier: both discards were counted before it.
+    assert_eq!(other_family_discards(&daemon, "announcement").await, 2.0);
+    drop(session);
+}
+
 /// RFC 7606 §4: an overrunning attribute withdraws the routes of its UPDATE.
 /// The session stays up, other routes stay, and later UPDATEs are processed.
 #[tokio::test]
