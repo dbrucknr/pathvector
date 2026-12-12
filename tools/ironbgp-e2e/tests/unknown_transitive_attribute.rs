@@ -85,9 +85,10 @@ async fn unimplemented_family_is_discarded_and_the_session_stays_up() {
         !source.contains("SOURCE_NOTIFICATION") && !source.contains("SOURCE_CLOSED"),
         "the session must stay up, with no NOTIFICATION:\n{source}"
     );
+    // Health checks also connect, so count sessions, not connections.
     assert_eq!(
-        source.matches("accepted connection").count(),
+        source.matches("session established").count(),
         1,
-        "one connection, never re-established:\n{source}"
+        "one session, never re-established:\n{source}"
     );
 }
