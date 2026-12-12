@@ -37,7 +37,7 @@ use std::time::Duration;
 use ironbgp_client::{DaemonClient, types::SessionState};
 use ironbgp_e2e::{
     GR_DROPPED_PREFIX, GR_DROPPED_PREFIX_V6, GR_KEPT_PREFIX, GR_KEPT_PREFIX_V6, GrReconnectHarness,
-    wait_for_log_lines, wait_for_route, wait_for_route_withdrawn,
+    wait_for_log_lines, wait_for_route, wait_for_route_with_diagnostics, wait_for_route_withdrawn,
 };
 
 const BOTH: [&str; 2] = [GR_KEPT_PREFIX, GR_DROPPED_PREFIX];
@@ -235,7 +235,7 @@ async fn routes_refreshed_in_mp_reach_survive_end_of_rib() {
         GR_KEPT_PREFIX_V6,
         GR_DROPPED_PREFIX_V6,
     ];
-    let mut h = GrReconnectHarness::scripted("reconnect-f-set-mp").await;
+    let mut h = GrReconnectHarness::scripted_dual_stack("reconnect-f-set-mp").await;
     wait_for_log_lines(
         &h.ironbgpd_id,
         "received IPv6 unicast End-of-RIB marker",
@@ -244,10 +244,16 @@ async fn routes_refreshed_in_mp_reach_survive_end_of_rib() {
     )
     .await
     .expect("the first session did not finish its initial update");
-    for prefix in [GR_KEPT_PREFIX_V6, GR_DROPPED_PREFIX_V6] {
-        wait_for_route(&mut h.client, prefix, Duration::from_secs(10))
-            .await
-            .unwrap_or_else(|e| panic!("before the session is lost: {e}"));
+    for prefix in ALL {
+        let ironbgpd = h.ironbgpd_id.clone();
+        wait_for_route_with_diagnostics(
+            &mut h.client,
+            prefix,
+            Duration::from_secs(10),
+            Some(&ironbgpd),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("before the session is lost: {e}"));
     }
     drop_session(&mut h).await;
     h.control("resume");

@@ -8243,6 +8243,43 @@ impl GrReconnectHarness {
         .await
     }
 
+    /// [`Self::scripted`] on a dual-stack network, for a scenario that
+    /// announces IPv6 routes (`reconnect-f-set-mp`). The mock is given an
+    /// address of the network's IPv6 subnet as their next hop, which ironbgpd
+    /// resolves through the connected route, so the routes are eligible.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::scripted`].
+    pub async fn scripted_dual_stack(scenario: &str) -> Self {
+        let test_id = alloc_test_id();
+        let network = DockerNetwork::create_in(
+            format!("ironbgp-gr-reconnect-v6-test-{test_id}"),
+            SubnetPool::ULA,
+        );
+        let next_hop = network.subnet().host_v6(0x99).to_string();
+        let mock = docker_start_mock_gr_peer(
+            &format!("gr-reconnect-mock-{test_id}"),
+            network.name(),
+            &[scenario, &next_hop],
+        );
+        wait_container_healthy(&mock.0, Duration::from_secs(30));
+        let peer = container_network_ip(&mock.0, network.name());
+        let peer_id = mock.0.clone();
+        let speaker_id = peer_id.clone();
+        Self::start(
+            network,
+            test_id,
+            None,
+            vec![mock],
+            vec![],
+            peer,
+            peer_id,
+            speaker_id,
+        )
+        .await
+    }
+
     /// A real GoBGP reached through a relay.
     ///
     /// # Panics
