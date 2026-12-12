@@ -49,6 +49,8 @@ struct Peer {
     remote_as: u32,
     role: Option<config::PeerRole>,
     member: bool,
+    /// RFC 7999 BLACKHOLE scope, if the session agreed to honor BLACKHOLE.
+    blackhole: Option<&'static [&'static str]>,
 }
 
 fn external(address: IpAddr, remote_as: u32, role: Option<config::PeerRole>) -> Peer {
@@ -57,6 +59,7 @@ fn external(address: IpAddr, remote_as: u32, role: Option<config::PeerRole>) -> 
         remote_as,
         role,
         member: false,
+        blackhole: None,
     }
 }
 
@@ -66,6 +69,7 @@ fn member(role: Option<config::PeerRole>) -> Peer {
         remote_as: OTHER_MEMBER,
         role,
         member: true,
+        blackhole: None,
     }
 }
 
@@ -96,7 +100,9 @@ fn peer_config(p: &Peer) -> config::PeerConfig {
         role: p.role,
         confederation_member: p.member,
         stale_route_time: Default::default(),
-        blackhole_authorized_prefixes: None,
+        blackhole_authorized_prefixes: p
+            .blackhole
+            .map(|scope| crate::blackhole::BlackholeScope::new(scope).unwrap()),
     }
 }
 
@@ -465,6 +471,7 @@ fn a_member_otc_still_reaches_another_member() {
         remote_as: 64502,
         role: None,
         member: true,
+        blackhole: None,
     };
     let (mut state, mut rx) = confederation(Some(CONFED_ID), &[member(None), other]);
     state.on_route_update(
@@ -587,6 +594,40 @@ fn any_otc_from_an_external_customer_is_a_counted_leak() {
             "ironbgpd_bgp_otc_leak_rejected_total",
             &[("peer", "192.0.2.10"), ("afi", "ipv4")]
         ),
+        Some(1)
+    );
+}
+
+/// A BLACKHOLE request is classified by the session's RFC 7999 agreement
+/// instead of the import policy, but RFC 9234 §5 still makes a leak
+/// ineligible (`BlackholeDenied::RouteLeak`). That refusal is counted and
+/// logged like the import policy's: ingress rule 2 from an external Peer.
+#[test]
+fn a_leaked_blackhole_request_is_a_counted_leak() {
+    let mut lateral = external(LATERAL, EXT_LATERAL, Some(config::PeerRole::Peer));
+    lateral.blackhole = Some(&["198.51.100.0/24", "2001:db8:1::/48"]);
+    let (mut state, _rx) = confederation(Some(CONFED_ID), &[lateral]);
+    let blackhole = |prefix: &str, otc: u32| {
+        let mut update = announce(prefix, external_path(EXT_LATERAL), Some(otc));
+        update.attributes.push(PathAttribute::Communities(vec![
+            ironbgp_types::Community::BLACKHOLE,
+        ]));
+        update
+    };
+    let snap = capture(|| {
+        // Leaks: the OTC is not the Peer's AS.
+        state.on_route_update(LATERAL, blackhole("198.51.100.1/32", MEMBER));
+        state.on_route_update(LATERAL, blackhole("2001:db8:1::1/128", CONFED_ID));
+        // Not a leak: the Peer's own AS.
+        state.on_route_update(LATERAL, blackhole("198.51.100.2/32", EXT_LATERAL));
+    });
+    let leaks = "ironbgpd_bgp_otc_leak_rejected_total";
+    assert_eq!(
+        counter(&snap, leaks, &[("peer", "192.0.2.11"), ("afi", "ipv4")]),
+        Some(1)
+    );
+    assert_eq!(
+        counter(&snap, leaks, &[("peer", "192.0.2.11"), ("afi", "ipv6")]),
         Some(1)
     );
 }

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use ironbgp_e2e::{
     CONFEDERATION_EXTERNAL_ROUTE, CONFEDERATION_FRR_ROUTE, CONFEDERATION_ID,
-    ConfederationRoleHarness, frr_route_otc, gobgp_rib_text, wait_for_frr_rib_entry,
+    ConfederationRoleHarness, frr_route_otc, gobgp_rib_contains, wait_for_frr_rib_entry,
 };
 
 /// The external route reaches the external FRR (Peer Role) carrying OTC = the
@@ -39,7 +39,7 @@ async fn otc_leaving_the_confederation_is_the_identifier_and_frr_accepts_it() {
     });
     assert_eq!(
         frr_route_otc(&h.frr_external_id, CONFEDERATION_EXTERNAL_ROUTE),
-        Some(vec![Some(u64::from(CONFEDERATION_ID))]),
+        Ok(Some(vec![Some(u64::from(CONFEDERATION_ID))])),
     );
 }
 
@@ -76,14 +76,16 @@ async fn a_member_otc_route_does_not_leave_the_confederation() {
     .expect("the export pipeline ran");
 
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let rib = gobgp_rib_text(&h.external_id);
-    assert!(
-        !rib.contains(CONFEDERATION_FRR_ROUTE),
-        "a route with a Member-AS OTC left the confederation (RFC 9234 section 5):\n{rib}"
+    // Each absence below is from a checked observation: a failed or
+    // unreadable query is an error, not evidence that the route was withheld.
+    assert_eq!(
+        gobgp_rib_contains(&h.external_id, CONFEDERATION_FRR_ROUTE).await,
+        Ok(false),
+        "a route with a Member-AS OTC left the confederation (RFC 9234 section 5)"
     );
     // The external FRR is a Peer: egress 2 keeps any OTC route from it anyway.
     assert_eq!(
         frr_route_otc(&h.frr_external_id, CONFEDERATION_FRR_ROUTE),
-        None
+        Ok(None)
     );
 }

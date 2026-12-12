@@ -215,7 +215,7 @@ pub(super) fn effective_confederation_member(
 pub(super) fn peer_blackhole(peer: &config::PeerConfig, role: Option<Role>) -> PeerBlackhole {
     PeerBlackhole::from_config(
         peer.blackhole_authorized_prefixes.as_ref(),
-        role.map(|r| (r, Asn::new(peer.remote_as))),
+        role.map(|r| (r, Asn::new(peer.remote_as), peer.address)),
     )
 }
 

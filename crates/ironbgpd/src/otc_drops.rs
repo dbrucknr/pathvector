@@ -6,7 +6,9 @@
 //!
 //! - **Ingress** (§5 ingress 1 and 2): a route from a Customer or RS-Client
 //!   with an OTC, or from a Peer with an OTC that is not the Peer's AS, is a
-//!   leak and is ineligible. `ironbgpd_bgp_otc_leak_rejected_total{peer, afi}`.
+//!   leak and is ineligible. `ironbgpd_bgp_otc_leak_rejected_total{peer, afi}`,
+//!   whether the import policy's leak term or a BLACKHOLE agreement's leak
+//!   guard (`daemon/blackhole.rs`) refused it.
 //! - **Egress from a confederation** (§5): "on egress from the AS Confederation,
 //!   an UPDATE MUST NOT contain an OTC Attribute with a value corresponding to
 //!   any Member-AS Number other than the AS Confederation Identifier".

@@ -19,13 +19,14 @@
 // other decision (or a withdrawal, or a session ending) releases here. FIB
 // programming stays with the caller, behind `ApplyFibChange`.
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ironbgp_policy::{Condition, OtcLeakCondition};
 use ironbgp_rib::{PeerId, Route};
 use ironbgp_types::{Community, IpAddress, Nlri};
 
 use crate::blackhole::{BlackholeScope, ScopeFamily};
+use crate::otc_drops::{Counted, OtcDrop};
 
 /// `true` when `route` carries the RFC 7999 BLACKHOLE community
 /// (`65535:666`, `0xFFFF029A`).
@@ -90,7 +91,7 @@ impl<A: IpAddress> AuthorizedBlackhole<A> {
 /// because a leak is ineligible whatever the route is for.
 pub(crate) struct BlackholeAgreement<A: IpAddress> {
     scope: Option<BlackholeScope>,
-    leak_guard: Option<OtcLeakCondition>,
+    leak_guard: Option<Counted<OtcLeakCondition>>,
     _family: std::marker::PhantomData<A>,
 }
 
@@ -123,9 +124,10 @@ impl<A: IpAddress> BlackholeAgreement<A> {
     }
 
     /// Keeps RFC 9234 §5 leak detection in force for blackhole requests on a
-    /// session that has a BGP Role.
+    /// session that has a BGP Role. The guard is [`Counted`], so a leak
+    /// refused here is counted and logged like one the import policy rejects.
     #[must_use]
-    pub(crate) fn with_leak_guard(mut self, guard: OtcLeakCondition) -> Self {
+    pub(crate) fn with_leak_guard(mut self, guard: Counted<OtcLeakCondition>) -> Self {
         self.leak_guard = Some(guard);
         self
     }
@@ -282,21 +284,31 @@ impl PeerBlackhole {
     /// The agreement a session's configuration describes: denied without a
     /// scope; with one, both families honor the scope's prefixes (a family the
     /// scope lists no prefix for covers nothing). `leak` is the session's RFC
-    /// 9234 role and the peer's ASN, when it has a role.
+    /// 9234 role, the peer's ASN and the peer's address (for the leak
+    /// counter), when it has a role.
     pub(crate) fn from_config(
         scope: Option<&BlackholeScope>,
-        leak: Option<(ironbgp_types::Role, ironbgp_types::Asn)>,
+        leak: Option<(ironbgp_types::Role, ironbgp_types::Asn, IpAddr)>,
     ) -> Self {
         let Some(scope) = scope else {
             return Self::denied();
         };
-        let guard = || leak.map(|(role, asn)| OtcLeakCondition::new(role, asn));
+        let guard = |afi| {
+            leak.map(|(role, asn, peer)| {
+                Counted::new(
+                    OtcLeakCondition::new(role, asn),
+                    peer,
+                    afi,
+                    OtcDrop::IngressLeak,
+                )
+            })
+        };
         let mut v4 = BlackholeAgreement::agreed(scope.clone());
         let mut v6 = BlackholeAgreement::agreed(scope.clone());
-        if let Some(g) = guard() {
+        if let Some(g) = guard("ipv4") {
             v4 = v4.with_leak_guard(g);
         }
-        if let Some(g) = guard() {
+        if let Some(g) = guard("ipv6") {
             v6 = v6.with_leak_guard(g);
         }
         Self { v4, v6 }
@@ -373,8 +385,12 @@ mod tests {
     /// authorized — the ROV exemption does not extend to it.
     #[test]
     fn leak_guard_still_applies_to_authorized_blackholes() {
-        let a = agreed(&["192.0.2.0/24"])
-            .with_leak_guard(OtcLeakCondition::new(Role::Provider, Asn::new(64500)));
+        let a = agreed(&["192.0.2.0/24"]).with_leak_guard(Counted::new(
+            OtcLeakCondition::new(Role::Provider, Asn::new(64500)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
+            "ipv4",
+            OtcDrop::IngressLeak,
+        ));
         let leaked = RouteBuilder::new("192.0.2.1/32".parse().unwrap(), Origin::Igp, AsPath::new())
             .community(Community::BLACKHOLE)
             .otc(Asn::new(64501))

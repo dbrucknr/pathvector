@@ -7235,14 +7235,14 @@ export_default = "accept"
 }
 
 /// The OTC values on `prefix`'s paths in FRR's BGP table (`show bgp ipv4
-/// unicast <prefix> json`, each path's `otc`), or `None` if FRR has no such
-/// prefix. A path without an OTC is listed as `None`.
+/// unicast <prefix> json`, each path's `otc`), or `Ok(None)` if FRR has no
+/// such prefix. A path without an OTC is listed as `None`.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if `docker exec` itself fails to run.
-#[must_use]
-pub fn frr_route_otc(container_id: &str, prefix: &str) -> Option<Vec<Option<u64>>> {
+/// As [`frr_route_otc_from`]: a failed `docker exec`/`vtysh` run or output
+/// that is not FRR's JSON object is an error, never an absent route.
+pub fn frr_route_otc(container_id: &str, prefix: &str) -> Result<Option<Vec<Option<u64>>>, String> {
     let out = Command::new("docker")
         .args([
             "exec",
@@ -7252,15 +7252,63 @@ pub fn frr_route_otc(container_id: &str, prefix: &str) -> Option<Vec<Option<u64>
             &format!("show bgp ipv4 unicast {prefix} json"),
         ])
         .output()
-        .expect("docker exec vtysh show bgp json");
-    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let paths = json.get("paths")?.as_array()?;
-    Some(
+        .map_err(|e| format!("could not run docker exec in {container_id}: {e}"))?;
+    frr_route_otc_from(out.status.success(), &out.stdout, &out.stderr)
+        .map_err(|e| format!("observing {prefix} in {container_id}: {e}"))
+}
+
+/// Reads one `show bgp ipv4 unicast <prefix> json` run for [`frr_route_otc`].
+///
+/// Only a successful run that printed a JSON object is an observation. An
+/// object without `paths` (FRR prints `{}` for a prefix not in its table) is
+/// absence; `paths` that is not an array is an error.
+///
+/// # Errors
+///
+/// Returns `Err(String)` when `success` is false, `stdout` is not a JSON
+/// object, or its `paths` is not an array.
+pub fn frr_route_otc_from(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Option<Vec<Option<u64>>>, String> {
+    if !success {
+        return Err(format!(
+            "`vtysh show bgp` failed; stderr: {}",
+            String::from_utf8_lossy(stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(stdout);
+    let Ok(serde_json::Value::Object(route)) = serde_json::from_str(text.trim()) else {
+        return Err(format!(
+            "`vtysh show bgp` printed no JSON object: {:?}",
+            text.trim()
+        ));
+    };
+    let Some(paths) = route.get("paths") else {
+        return Ok(None);
+    };
+    let paths = paths
+        .as_array()
+        .ok_or_else(|| format!("`paths` is not an array: {paths}"))?;
+    Ok(Some(
         paths
             .iter()
             .map(|p| p.get("otc").and_then(serde_json::Value::as_u64))
             .collect(),
-    )
+    ))
+}
+
+/// Whether `prefix` is in GoBGP's IPv4 global RIB, from one checked
+/// observation ([`gobgp_rib_holds`]), given at most 10 s.
+///
+/// # Errors
+///
+/// Returns `Err(String)` if the RIB cannot be observed: Docker cannot be run,
+/// the container or `gobgp` fails or does not answer in time, or the output
+/// cannot be read. That is not evidence the prefix is absent.
+pub async fn gobgp_rib_contains(container_id: &str, prefix: &str) -> Result<bool, String> {
+    observe_gobgp_rib(DOCKER, container_id, prefix, false, Duration::from_secs(10)).await
 }
 
 /// [`ConfederationHarness`]'s topology with RFC 9234 Roles, plus a second
@@ -8834,8 +8882,8 @@ exit
 #[cfg(test)]
 mod tests {
     use super::{
-        daemon_binary, gobgp_gr_negotiated_for_ipv4_unicast, gobgp_rib_holds, target_dir,
-        workspace_root,
+        daemon_binary, frr_route_otc_from, gobgp_gr_negotiated_for_ipv4_unicast, gobgp_rib_holds,
+        target_dir, workspace_root,
     };
 
     const PREFIX: &str = "192.0.2.0/24";
@@ -8872,6 +8920,31 @@ mod tests {
     fn a_route_still_present_is_seen() {
         let stdout = br#"{"192.0.2.0/24":[{"nlri":{"prefix":"192.0.2.0/24"}}]}"#;
         assert_eq!(gobgp_rib_holds(true, stdout, b"", PREFIX), Ok(true));
+    }
+
+    /// A failed `vtysh` run, or output that is not FRR's object, is an error,
+    /// not an absent route; only a successful `{}` is absence.
+    #[test]
+    fn an_frr_otc_observation_is_absence_only_when_it_succeeds() {
+        assert!(frr_route_otc_from(false, b"{}", b"Error: No such container: abc").is_err());
+        for stdout in [
+            &b""[..],
+            b"null",
+            b"[]",
+            b"% Unknown command",
+            br#"{"paths":{}}"#,
+        ] {
+            assert!(
+                frr_route_otc_from(true, stdout, b"").is_err(),
+                "{:?}",
+                String::from_utf8_lossy(stdout)
+            );
+        }
+        assert_eq!(frr_route_otc_from(true, b"{}\n", b""), Ok(None));
+        assert_eq!(
+            frr_route_otc_from(true, br#"{"paths":[{"otc":64512},{}]}"#, b""),
+            Ok(Some(vec![Some(64512), None]))
+        );
     }
 
     /// The prefix is matched as a whole key, not as a substring.
