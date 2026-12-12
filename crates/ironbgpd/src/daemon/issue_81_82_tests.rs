@@ -489,11 +489,15 @@ fn graceful_restart_keeps_otc_leak_rejection_and_ingress_otc_attachment() {
         state.import_policies.get_mut(&a()).unwrap(),
         Role::Provider,
         Asn::new(AS_A),
+        a(),
+        "ipv4",
     );
     super::install_otc_import_term(
         state.import_policies_v6.get_mut(&a()).unwrap(),
         Role::Provider,
         Asn::new(AS_A),
+        a(),
+        "ipv6",
     );
     let mut leaked = v4_update(UNICAST_V4, &[]);
     leaked
@@ -529,11 +533,15 @@ fn graceful_restart_keeps_otc_leak_rejection_and_ingress_otc_attachment() {
         state.import_policies.get_mut(&a()).unwrap(),
         Role::Customer,
         Asn::new(AS_A),
+        a(),
+        "ipv4",
     );
     super::install_otc_import_term(
         state.import_policies_v6.get_mut(&a()).unwrap(),
         Role::Customer,
         Asn::new(AS_A),
+        a(),
+        "ipv6",
     );
     state.on_route_update(a(), v4_update(UNICAST_V4, &[]));
     state.on_route_update(a(), v6_update(UNICAST_V6, &[]));

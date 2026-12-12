@@ -93,6 +93,11 @@
 //                                                                      MP_UNREACH_NLRI or End-of-RIB. family: ipv4_unicast|
 //                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
 //                                                                      kind: announcement|withdrawal|end_of_rib
+//     ironbgpd_bgp_otc_leak_rejected_total{peer, afi}            — routes from the peer made ineligible as RFC 9234 §5 leaks
+//                                                                      (ingress 1 and 2), counted per decision (`otc_drops`)
+//     ironbgpd_bgp_otc_egress_blocked_total{peer, afi, reason}   — routes RFC 9234 §5 kept from the peer, per applied export
+//                                                                      decision; reason: member_as (egress from the
+//                                                                      confederation with a Member-AS OTC)
 //     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
 //     ironbgpd_grpc_requests_too_large_total{method}             — management requests refused, before the method ran,
 //                                                                      for being over the 4 MiB request limit
@@ -664,6 +669,29 @@ pub fn on_unnegotiated_discard(peer: IpAddr, family: &'static str, kind: &'stati
         "peer" => peer.to_string(),
         "family" => family,
         "kind" => kind
+    )
+    .increment(1);
+}
+
+/// Increment `ironbgpd_bgp_otc_leak_rejected_total` for one route from `peer`
+/// that RFC 9234 §5's ingress rules made ineligible (`otc_drops`).
+pub fn on_otc_leak_rejected(peer: IpAddr, afi: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_otc_leak_rejected_total",
+        "peer" => peer.to_string(),
+        "afi" => afi
+    )
+    .increment(1);
+}
+
+/// Increment `ironbgpd_bgp_otc_egress_blocked_total` for one route RFC 9234 §5
+/// kept from `peer` (`otc_drops`). `reason` is `member_as`.
+pub fn on_otc_egress_blocked(peer: IpAddr, afi: &'static str, reason: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_otc_egress_blocked_total",
+        "peer" => peer.to_string(),
+        "afi" => afi,
+        "reason" => reason
     )
     .increment(1);
 }

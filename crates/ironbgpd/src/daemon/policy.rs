@@ -198,7 +198,7 @@ impl DaemonState {
             .get(&peer_ip)
             .copied()
             .zip(self.rib.peer_remote_as.get(&peer_ip).copied())
-            .map(|(role, asn)| (role, Asn::new(asn)));
+            .map(|(role, asn)| (role, Asn::new(asn), peer_ip));
         self.blackhole_sessions
             .insert(peer_ip, PeerBlackhole::from_config(scope, leak));
         self.reevaluate_import_for_peer(peer_ip);

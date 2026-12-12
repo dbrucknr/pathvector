@@ -545,7 +545,7 @@ fn suppression_to_proto(why: WithheldBy) -> proto::ExportSuppression {
         WithheldBy::SourcePeer => S::SourcePeer,
         WithheldBy::Reflection => S::Reflection,
         WithheldBy::NoLocalIpv6 => S::NoLocalIpv6,
-        WithheldBy::Export(NotSent::Policy) => S::ExportPolicy,
+        WithheldBy::Export(NotSent::Policy | NotSent::OtcMemberAs { .. }) => S::ExportPolicy,
         WithheldBy::Export(NotSent::PeersOwnAddress) => S::PeersOwnAddress,
         WithheldBy::Export(NotSent::NextHopRequired { .. }) => S::NextHopRequired,
         WithheldBy::Export(NotSent::NoNextHop) => S::NoNextHop,

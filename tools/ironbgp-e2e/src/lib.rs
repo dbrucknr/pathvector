@@ -7126,6 +7126,330 @@ fn confederation_gobgp_announce_external(container_id: &str, nexthop: Ipv4Addr) 
     );
 }
 
+// ── ConfederationRoleHarness (RFC 9234 OTC across RFC 5065, real interop) ──────
+
+/// The FRR peer outside the confederation in [`ConfederationRoleHarness`],
+/// lateral (RFC 9234 Peer Role) to the confederation.
+pub const CONFEDERATION_FRR_EXTERNAL_AS: u32 = 65098;
+
+/// Fixed IP of the external FRR peer in [`ConfederationRoleHarness`].
+#[must_use]
+pub fn confederation_frr_external_ip(subnet: Subnet) -> String {
+    subnet.host_str(40)
+}
+
+/// Writes an FRR bgpd config for a peer outside the confederation that runs
+/// RFC 9234 with the Peer Role toward ironbgpd (`neighbor ... local-role
+/// peer`).
+///
+/// FRR then applies RFC 9234 §5 ingress rule 2 to what ironbgpd sends: "If a
+/// route with the OTC Attribute is received from a Peer ... and the Attribute
+/// has a value that is not equal to the remote (i.e., Peer's) AS number, then
+/// it is a route leak and MUST be considered ineligible." The remote AS FRR
+/// sees is [`CONFEDERATION_ID`], so FRR is an independent oracle of the OTC
+/// value ironbgpd adds on egress from the confederation.
+///
+/// # Panics
+///
+/// Panics if the temporary file cannot be created or written.
+#[must_use]
+pub fn write_frr_config_external_peer_role(ironbgpd_ip: &str) -> NamedTempFile {
+    let mut f = NamedTempFile::new().expect("create temp frr external peer-role config");
+    write!(
+        f,
+        "
+frr defaults traditional
+
+router bgp {CONFEDERATION_FRR_EXTERNAL_AS}
+ bgp router-id 1.0.0.4
+ no bgp ebgp-requires-policy
+ neighbor {ironbgpd_ip} remote-as {CONFEDERATION_ID}
+ neighbor {ironbgpd_ip} passive
+ neighbor {ironbgpd_ip} local-role peer
+ !
+ address-family ipv4 unicast
+  neighbor {ironbgpd_ip} activate
+ exit-address-family
+exit
+"
+    )
+    .expect("write frr external peer-role config");
+    f
+}
+
+/// Writes the ironbgpd config for [`ConfederationRoleHarness`]: the
+/// [`ConfederationHarness`] topology, with Roles. ironbgpd is the Customer of
+/// the FRR member (`role = "customer"`: the member is its Provider, so RFC 9234
+/// §5 ingress rule 3 adds OTC = [`CONFEDERATION_FRR_MEMBER_AS`] to the
+/// member's route), the lateral Peer of the external FRR, and has no Role
+/// toward the external GoBGP peer.
+///
+/// # Panics
+///
+/// Panics if the temporary file cannot be created or written.
+#[must_use]
+pub fn write_daemon_config_confederation_roles(
+    frr_ip: Ipv4Addr,
+    external_ip: Ipv4Addr,
+    frr_external_ip: Ipv4Addr,
+) -> NamedTempFile {
+    let mut f = NamedTempFile::new().expect("create temp ironbgpd confederation-roles config");
+    write!(
+        f,
+        r#"
+[daemon]
+local_as         = {CONFEDERATION_IRONBGPD_MEMBER_AS}
+bgp_id           = "10.0.0.2"
+hold_time        = 9
+grpc_port        = {IRONBGPD_GRPC_PORT}
+{MANAGEMENT_OVER_MAPPED_PORT}
+confederation_id = {CONFEDERATION_ID}
+
+[[peers]]
+address              = "{frr_ip}"
+port                 = {GOBGPD_BGP_PORT}
+remote_as            = {CONFEDERATION_FRR_MEMBER_AS}
+confederation_member = true
+role                 = "customer"
+import_default       = "accept"
+export_default       = "accept"
+
+[[peers]]
+address        = "{external_ip}"
+port           = {GOBGPD_BGP_PORT}
+remote_as      = {CONFEDERATION_EXTERNAL_AS}
+import_default = "accept"
+export_default = "accept"
+
+[[peers]]
+address        = "{frr_external_ip}"
+port           = {GOBGPD_BGP_PORT}
+remote_as      = {CONFEDERATION_FRR_EXTERNAL_AS}
+role           = "peer"
+import_default = "accept"
+export_default = "accept"
+"#
+    )
+    .expect("write ironbgpd confederation-roles config");
+    f
+}
+
+/// The OTC values on `prefix`'s paths in FRR's BGP table (`show bgp ipv4
+/// unicast <prefix> json`, each path's `otc`), or `Ok(None)` if FRR has no
+/// such prefix. A path without an OTC is listed as `None`.
+///
+/// # Errors
+///
+/// As [`frr_route_otc_from`]: a failed `docker exec`/`vtysh` run or output
+/// that is not FRR's JSON object is an error, never an absent route.
+pub fn frr_route_otc(container_id: &str, prefix: &str) -> Result<Option<Vec<Option<u64>>>, String> {
+    let out = Command::new("docker")
+        .args([
+            "exec",
+            container_id,
+            "vtysh",
+            "-c",
+            &format!("show bgp ipv4 unicast {prefix} json"),
+        ])
+        .output()
+        .map_err(|e| format!("could not run docker exec in {container_id}: {e}"))?;
+    frr_route_otc_from(out.status.success(), &out.stdout, &out.stderr)
+        .map_err(|e| format!("observing {prefix} in {container_id}: {e}"))
+}
+
+/// Reads one `show bgp ipv4 unicast <prefix> json` run for [`frr_route_otc`].
+///
+/// Only a successful run that printed a JSON object is an observation. An
+/// object without `paths` (FRR prints `{}` for a prefix not in its table) is
+/// absence; `paths` that is not an array is an error.
+///
+/// # Errors
+///
+/// Returns `Err(String)` when `success` is false, `stdout` is not a JSON
+/// object, or its `paths` is not an array.
+pub fn frr_route_otc_from(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Option<Vec<Option<u64>>>, String> {
+    if !success {
+        return Err(format!(
+            "`vtysh show bgp` failed; stderr: {}",
+            String::from_utf8_lossy(stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(stdout);
+    let Ok(serde_json::Value::Object(route)) = serde_json::from_str(text.trim()) else {
+        return Err(format!(
+            "`vtysh show bgp` printed no JSON object: {:?}",
+            text.trim()
+        ));
+    };
+    let Some(paths) = route.get("paths") else {
+        return Ok(None);
+    };
+    let paths = paths
+        .as_array()
+        .ok_or_else(|| format!("`paths` is not an array: {paths}"))?;
+    Ok(Some(
+        paths
+            .iter()
+            .map(|p| p.get("otc").and_then(serde_json::Value::as_u64))
+            .collect(),
+    ))
+}
+
+/// Whether `prefix` is in GoBGP's IPv4 global RIB, from one checked
+/// observation ([`gobgp_rib_holds`]), given at most 10 s.
+///
+/// # Errors
+///
+/// Returns `Err(String)` if the RIB cannot be observed: Docker cannot be run,
+/// the container or `gobgp` fails or does not answer in time, or the output
+/// cannot be read. That is not evidence the prefix is absent.
+pub async fn gobgp_rib_contains(container_id: &str, prefix: &str) -> Result<bool, String> {
+    observe_gobgp_rib(DOCKER, container_id, prefix, false, Duration::from_secs(10)).await
+}
+
+/// [`ConfederationHarness`]'s topology with RFC 9234 Roles, plus a second
+/// peer outside the confederation: an external FRR in the Peer Role.
+///
+/// - FRR member ([`CONFEDERATION_FRR_MEMBER_AS`]) announces
+///   [`CONFEDERATION_FRR_ROUTE`]. ironbgpd's Role toward it is Customer, so
+///   the route gets OTC = the member's Member-AS Number on ingress (§5
+///   ingress 3), and RFC 9234 §5 then forbids it from leaving the
+///   confederation.
+/// - External GoBGP ([`CONFEDERATION_EXTERNAL_AS`], no Role) announces
+///   [`CONFEDERATION_EXTERNAL_ROUTE`] without OTC. ironbgpd adds an OTC when
+///   sending it to the external FRR (§5 egress 1), which must be
+///   [`CONFEDERATION_ID`].
+/// - External FRR ([`CONFEDERATION_FRR_EXTERNAL_AS`], Peer Role both sides)
+///   checks that OTC by ingress rule 2.
+pub struct ConfederationRoleHarness {
+    // Containers must drop before the network (declaration order = drop order).
+    _frr: ContainerGuard,
+    _frr_external: ContainerGuard,
+    _external: ContainerGuard,
+    _ironbgpd: ContainerGuard,
+    _configs: Vec<NamedTempFile>,
+    pub client: IronbgpClient,
+    /// Container ID of the FRR member.
+    pub frr_id: String,
+    /// Container ID of the external FRR (Peer Role).
+    pub frr_external_id: String,
+    /// Container ID of the external GoBGP (no Role).
+    pub external_id: String,
+    _network: DockerNetwork,
+}
+
+impl ConfederationRoleHarness {
+    /// Starts the four speakers, waits for the three sessions to reach
+    /// `Established`, then announces [`CONFEDERATION_EXTERNAL_ROUTE`] from
+    /// GoBGP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any container fails to start, or a session doesn't reach
+    /// `Established` within 30s.
+    pub async fn new() -> Self {
+        let test_id = alloc_test_id();
+        let grpc_host_port = alloc_grpc_port();
+        let network_name = format!("ironbgp-confederation-role-test-{test_id}");
+        let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::CONFEDERATION);
+        let frr_ip_str = confederation_frr_ip(network.subnet());
+        let ironbgp_ip_str = confederation_ironbgpd_ip(network.subnet());
+        let external_ip_str = confederation_external_ip(network.subnet());
+        let frr_external_ip_str = confederation_frr_external_ip(network.subnet());
+
+        let start_frr = |name: &str, ip: &str, config: &NamedTempFile| {
+            let guard = docker_start_with_caps(
+                &format!("{name}-{test_id}"),
+                FRR_IMAGE,
+                &network_name,
+                Some(ip),
+                true,
+                true,
+                config.path().to_str().unwrap(),
+                "/etc/frr/frr.conf",
+                None,
+                None,
+            );
+            wait_container_healthy(&guard.0, Duration::from_secs(60));
+            guard
+        };
+        let frr_config = write_frr_config_confederation(&ironbgp_ip_str);
+        let frr = start_frr("frr-confed-role-member", &frr_ip_str, &frr_config);
+        let frr_external_config = write_frr_config_external_peer_role(&ironbgp_ip_str);
+        let frr_external = start_frr(
+            "frr-confed-role-external",
+            &frr_external_ip_str,
+            &frr_external_config,
+        );
+
+        let external_config = write_gobgp_config_confederation_external();
+        let external = docker_start(
+            &format!("gobgp-confed-role-external-{test_id}"),
+            GOBGPD_IMAGE,
+            &network_name,
+            Some(&external_ip_str),
+            false,
+            external_config.path().to_str().unwrap(),
+            "/etc/gobgp/gobgpd.conf",
+            None,
+            None,
+        );
+        wait_container_healthy(&external.0, Duration::from_secs(30));
+
+        let frr_ip: Ipv4Addr = frr_ip_str.parse().unwrap();
+        let external_ip: Ipv4Addr = external_ip_str.parse().unwrap();
+        let frr_external_ip: Ipv4Addr = frr_external_ip_str.parse().unwrap();
+        let ironbgpd_config =
+            write_daemon_config_confederation_roles(frr_ip, external_ip, frr_external_ip);
+        let ironbgpd = docker_start(
+            &format!("ironbgpd-confed-role-{test_id}"),
+            IRONBGPD_IMAGE,
+            &network_name,
+            Some(&ironbgp_ip_str),
+            false,
+            ironbgpd_config.path().to_str().unwrap(),
+            "/etc/ironbgpd.toml",
+            Some(grpc_host_port),
+            Some("/etc/ironbgpd.toml"),
+        );
+
+        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
+            .expect("IronbgpClient::connect for ConfederationRoleHarness");
+        for (ip, who) in [
+            (frr_ip, "the FRR member"),
+            (external_ip, "the external GoBGP peer"),
+            (frr_external_ip, "the external FRR peer (Peer Role)"),
+        ] {
+            wait_for_established(&mut client, ip, Duration::from_secs(30))
+                .await
+                .unwrap_or_else(|e| panic!("session with {who} not Established: {e:?}"));
+        }
+        confederation_gobgp_announce_external(&external.0, external_ip);
+
+        ConfederationRoleHarness {
+            frr_id: frr.0.clone(),
+            frr_external_id: frr_external.0.clone(),
+            external_id: external.0.clone(),
+            _frr: frr,
+            _frr_external: frr_external,
+            _external: external,
+            _ironbgpd: ironbgpd,
+            _configs: vec![
+                frr_config,
+                frr_external_config,
+                external_config,
+                ironbgpd_config,
+            ],
+            client,
+            _network: network,
+        }
+    }
+}
+
 // ── SelectionDeferralHarness (RFC 4724 §4.1 real interop) ──────────────────────
 
 /// Prefix [`MOCK_BGP_GR_PEER_IMAGE`] announces in every
@@ -8558,8 +8882,8 @@ exit
 #[cfg(test)]
 mod tests {
     use super::{
-        daemon_binary, gobgp_gr_negotiated_for_ipv4_unicast, gobgp_rib_holds, target_dir,
-        workspace_root,
+        daemon_binary, frr_route_otc_from, gobgp_gr_negotiated_for_ipv4_unicast, gobgp_rib_holds,
+        target_dir, workspace_root,
     };
 
     const PREFIX: &str = "192.0.2.0/24";
@@ -8596,6 +8920,31 @@ mod tests {
     fn a_route_still_present_is_seen() {
         let stdout = br#"{"192.0.2.0/24":[{"nlri":{"prefix":"192.0.2.0/24"}}]}"#;
         assert_eq!(gobgp_rib_holds(true, stdout, b"", PREFIX), Ok(true));
+    }
+
+    /// A failed `vtysh` run, or output that is not FRR's object, is an error,
+    /// not an absent route; only a successful `{}` is absence.
+    #[test]
+    fn an_frr_otc_observation_is_absence_only_when_it_succeeds() {
+        assert!(frr_route_otc_from(false, b"{}", b"Error: No such container: abc").is_err());
+        for stdout in [
+            &b""[..],
+            b"null",
+            b"[]",
+            b"% Unknown command",
+            br#"{"paths":{}}"#,
+        ] {
+            assert!(
+                frr_route_otc_from(true, stdout, b"").is_err(),
+                "{:?}",
+                String::from_utf8_lossy(stdout)
+            );
+        }
+        assert_eq!(frr_route_otc_from(true, b"{}\n", b""), Ok(None));
+        assert_eq!(
+            frr_route_otc_from(true, br#"{"paths":[{"otc":64512},{}]}"#, b""),
+            Ok(Some(vec![Some(64512), None]))
+        );
     }
 
     /// The prefix is matched as a whole key, not as a substring.

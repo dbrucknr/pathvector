@@ -364,11 +364,21 @@ impl DaemonState {
             })
             .unzip();
 
+        // The same peer type as `peer_config_types` below: the OTC added
+        // toward a peer outside the confederation carries its identifier.
+        let export_peer_type = |p: &config::PeerConfig| {
+            config_peer_type(
+                local_as,
+                p.remote_as,
+                p.confederation_member && confederation_id.is_some(),
+            )
+        };
         let export_policies = peers
             .iter()
             .map(|p| {
                 let role = peer_roles.get(&p.address).copied();
-                let policy = base_export_policy(p.export_default, local_as, p.remote_as, role);
+                let policy =
+                    base_export_policy(p, export_peer_type(p), local_as, confederation_id, role);
                 (p.address, policy)
             })
             .collect();
@@ -382,7 +392,8 @@ impl DaemonState {
             .iter()
             .map(|p| {
                 let role = peer_roles.get(&p.address).copied();
-                let policy = base_export_policy(p.export_default, local_as, p.remote_as, role);
+                let policy =
+                    base_export_policy(p, export_peer_type(p), local_as, confederation_id, role);
                 (p.address, policy)
             })
             .collect();

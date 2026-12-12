@@ -296,7 +296,7 @@ use ingress::{Disposition, IngressDrop, IngressGate, ReflectionLoop, treat_as_wi
 use max_prefix_cease::max_prefix_cease;
 use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,
-    install_otc_export_term, make_adj_ribs_out_pair, peer_blackhole, resolve_export_default,
+    make_adj_ribs_out_pair, peer_blackhole,
 };
 use policy_store::forget_removed_peer;
 
@@ -320,7 +320,7 @@ use ironbgp_rib::oracle::AlwaysReachable;
 #[cfg(test)]
 use peer::run_command_processor;
 #[cfg(test)]
-use peering::{install_otc_import_term, resolve_import_default};
+use peering::{install_otc_import_term, resolve_export_default, resolve_import_default};
 #[cfg(test)]
 use route::MraiTracker;
 #[cfg(test)]

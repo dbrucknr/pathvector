@@ -3,7 +3,7 @@
 //! outbound tables. No I/O, no async; the only shared state is the RPKI cache
 //! handle an RFC 6811 policy term reads.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ironbgp_policy::{
     AnyCondition, BgpRoute, Condition, DefaultAction, OtcLeakCondition, OtcPropagationCondition,
@@ -14,6 +14,7 @@ use ironbgp_rpki::{RoaValidity, RtrHandle};
 use ironbgp_types::{Asn, IpAddress, PeerType, Role};
 
 use super::blackhole::PeerBlackhole;
+use crate::otc_drops::{Counted, OtcDrop};
 use crate::{
     config,
     persistence::{PerFamily, PolicyDefaults},
@@ -214,7 +215,7 @@ pub(super) fn effective_confederation_member(
 pub(super) fn peer_blackhole(peer: &config::PeerConfig, role: Option<Role>) -> PeerBlackhole {
     PeerBlackhole::from_config(
         peer.blackhole_authorized_prefixes.as_ref(),
-        role.map(|r| (r, Asn::new(peer.remote_as))),
+        role.map(|r| (r, Asn::new(peer.remote_as), peer.address)),
     )
 }
 
@@ -225,13 +226,25 @@ pub(super) fn peer_blackhole(peer: &config::PeerConfig, role: Option<Role>) -> P
 /// the ingress-attach term (`OTC = peer_asn`) when `session_role` is
 /// `Customer`, `Peer`, or `RsClient` — i.e. the route came from our
 /// Provider/Peer/RS on this session.
+///
+/// `peer` and `afi` (`ipv4` or `ipv6`) name the policy's session and family:
+/// each leak the term rejects is counted and logged under them
+/// ([`crate::otc_drops`]). The leak term is the policy's first, so a match
+/// is always a rejection.
 pub(super) fn install_otc_import_term<R: BgpRoute>(
     policy: &mut Policy<R>,
     session_role: Role,
     peer_asn: Asn,
+    peer: IpAddr,
+    afi: &'static str,
 ) {
     policy.add_term(Term::new(
-        OtcLeakCondition::new(session_role, peer_asn),
+        Counted::new(
+            OtcLeakCondition::new(session_role, peer_asn),
+            peer,
+            afi,
+            OtcDrop::IngressLeak,
+        ),
         Reject,
     ));
     if matches!(session_role, Role::Customer | Role::Peer | Role::RsClient) {
@@ -239,13 +252,24 @@ pub(super) fn install_otc_import_term<R: BgpRoute>(
     }
 }
 
-/// RFC 9234 §6 egress terms for a peer configured with `session_role`.
+/// RFC 9234 §5 egress terms for a peer configured with `session_role`.
 ///
 /// Installs the propagation-block term (reject routes that already carry
 /// OTC) when `session_role` is `Customer`, `Peer`, or `RsClient` — i.e.
 /// we're sending to our Provider/Peer/RS on this session. Installs the
 /// egress-attach term (`OTC = local_asn`) when `session_role` is `Provider`,
 /// `Peer`, or `RouteServer` — i.e. we're sending to our Customer/Peer/RS-Client.
+///
+/// `local_asn` is "the AS number of the local AS" as this peer sees it: the
+/// AS Confederation Identifier toward a peer outside our confederation, the
+/// Member-AS Number toward a member ([`effective_session_as`]; RFC 9234 §5:
+/// "If an OTC Attribute is added on egress from the AS Confederation, its
+/// value MUST equal the AS Confederation Identifier"; RFC 5065 §4).
+///
+/// The propagation block is not counted: export policy is also evaluated for
+/// read-only management queries, so a count here would include them. The
+/// confederation egress rule is counted where verdicts are applied
+/// (`outbound::apply_verdict`).
 pub(super) fn install_otc_export_term<R: BgpRoute>(
     policy: &mut Policy<R>,
     session_role: Role,
@@ -299,8 +323,8 @@ pub(super) fn import_policy_pair(
     // import_default_v6 takes precedence; falls back to import_default,
     // then to the RFC 8212 default for the peer type.
     let default_v6 = peer.import_default_v6.or(peer.import_default);
-    let mut v4 = base_import_policy(peer.import_default, local_as, peer.remote_as, role);
-    let mut v6 = base_import_policy(default_v6, local_as, peer.remote_as, role);
+    let mut v4 = base_import_policy(peer, peer.import_default, local_as, role, "ipv4");
+    let mut v6 = base_import_policy(peer, default_v6, local_as, role, "ipv6");
     if let Some(rtr) = rov {
         install_rov_import_term(&mut v4, rtr, Asn::new(local_as));
         install_rov_import_term(&mut v6, rtr, Asn::new(local_as));
@@ -311,29 +335,46 @@ pub(super) fn import_policy_pair(
 /// One address family's import policy before any RPKI term: the RFC 8212
 /// default, plus the RFC 9234 ingress terms when the peer has a role.
 fn base_import_policy<R: BgpRoute>(
+    peer: &config::PeerConfig,
     default: Option<config::ImportDefault>,
     local_as: u32,
-    remote_as: u32,
     role: Option<Role>,
+    afi: &'static str,
 ) -> Policy<R> {
-    let mut policy = Policy::new(resolve_import_default(default, remote_as != local_as));
+    let mut policy = Policy::new(resolve_import_default(default, peer.remote_as != local_as));
     if let Some(role) = role {
-        install_otc_import_term(&mut policy, role, Asn::new(remote_as));
+        install_otc_import_term(
+            &mut policy,
+            role,
+            Asn::new(peer.remote_as),
+            peer.address,
+            afi,
+        );
     }
     policy
 }
 
-/// A peer's export policy as configured: the RFC 8212 default for its type,
-/// plus the RFC 9234 egress terms when it has a role.
+/// A peer's export policy for one family as configured: the RFC 8212 default for its type, plus the RFC 9234 egress
+/// terms when it has a role. `peer_type` is the peer's configured type
+/// ([`config_peer_type`]): the OTC this side adds carries the AS number the
+/// peer sees ([`effective_session_as`]), the AS Confederation Identifier for
+/// a peer outside our confederation.
+///
+/// Startup and `AddPeer` both build export policy here.
 pub(super) fn base_export_policy<R: BgpRoute>(
-    default: Option<config::ExportDefault>,
+    peer: &config::PeerConfig,
+    peer_type: PeerType,
     local_as: u32,
-    remote_as: u32,
+    confederation_id: Option<u32>,
     role: Option<Role>,
 ) -> Policy<R> {
-    let mut policy = Policy::new(resolve_export_default(default, remote_as != local_as));
+    let mut policy = Policy::new(resolve_export_default(
+        peer.export_default,
+        peer.remote_as != local_as,
+    ));
     if let Some(role) = role {
-        install_otc_export_term(&mut policy, role, Asn::new(local_as));
+        let otc = effective_session_as(local_as, confederation_id, peer_type);
+        install_otc_export_term(&mut policy, role, Asn::new(otc));
     }
     policy
 }

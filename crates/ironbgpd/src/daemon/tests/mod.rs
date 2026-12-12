@@ -26,6 +26,7 @@ mod mp_nlri_first_on_wire;
 mod mp_unsupported_and_v6_confed;
 mod mrai_timer;
 mod next_hop_validation;
+mod otc_confederation;
 mod otc_roles;
 mod outbound_attributes;
 mod peering_rules;

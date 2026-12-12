@@ -179,6 +179,8 @@ fn route_leak_blackhole_request_is_still_ineligible() {
         state.import_policies.get_mut(&a()).unwrap(),
         Role::Provider,
         Asn::new(AS_A),
+        a(),
+        "ipv4",
     );
     std::sync::Arc::make_mut(&mut state.rib)
         .peer_roles
