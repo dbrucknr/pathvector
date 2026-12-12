@@ -25,6 +25,13 @@ pub(crate) enum Mutant {
     /// `LocRib::withdraw_peer_from` looks only at the prefixes it is told,
     /// and never at every prefix (ADR-071).
     WithdrawPeerTrustsLikely,
+    /// `LocRib::insert` asks whether the prefix is already linked to the new
+    /// candidate's next hop after storing the candidate, so the candidate
+    /// finds itself and a next hop new to the prefix is never linked (#522).
+    LinkCheckSeesNewCandidate,
+    /// `LocRib::insert` replacing a candidate through another next hop
+    /// leaves the prefix linked to the old one (#522).
+    ReplaceKeepsOldNextHopLink,
     /// An Adj-RIB-Out's attribute sets are matched ignoring the MED, so
     /// routes that differ only in MED share one set (ADR-084).
     InternKeyIgnoresMed,

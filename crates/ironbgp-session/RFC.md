@@ -537,8 +537,9 @@ enforces role-pair compatibility at session-establishment time.
 |---|---|---|---|
 | BGP Role capability (code 9): 1-byte value, roles 0–4 | `src/message/open.rs` | ✅ | `test_role_capability_roundtrip_all_defined_values` |
 | Unrecognized role value (5–255) decodes without erroring | `src/message/open.rs` | ✅ | `test_role_capability_unrecognized_value_decodes_as_unknown` |
+| An unassigned received Role (5–255) is still a Role Capability: with a local Role it corresponds to nothing in Table 2 → Role Mismatch; it takes part in the duplicate rule whether or not we advertise a Role (§4.2) | `src/fsm/mod.rs` `validate_open`, `Capability::received_role_value` | ✅ | Fixed 2026-12-12 (until then it was ignored as if absent). `every_local_and_received_role_pair_follows_table_2` (all 6×256 pairs against Table 2 written out in the test), `any_set_of_received_roles_follows_rfc_9234` (proptest), `tests/role_mismatch.rs` (loopback TCP, NOTIFICATION bytes 2/11, `ironbgp_session_open_refused_total{peer, reason}`, log line) |
 | Truncated Role capability body is a decode error, not a panic | `src/message/open.rs` | ✅ | `test_truncated_role_capability_is_error` |
-| Role-pair correctness at OPEN exchange (Provider↔Customer, RS↔RS-Client, Peer↔Peer) | `src/fsm/mod.rs` `validate_open` | ✅ | `test_role_pair_matrix` (25 combinations) |
+| Role-pair correctness at OPEN exchange (Provider↔Customer, RS↔RS-Client, Peer↔Peer) | `src/fsm/mod.rs` `validate_open` | ✅ | `test_role_pair_matrix` (25 combinations), `every_local_and_received_role_pair_follows_table_2` |
 | Non-strict default: Role absent on either side is not a mismatch | `src/fsm/mod.rs` `validate_open` | ✅ | `test_role_absent_on_peer_side_is_not_a_mismatch`, `test_role_absent_locally_is_not_a_mismatch` |
 | NOTIFICATION code 2 subcode 11 (Role Mismatch) on incompatible pairs | `src/message/notification.rs` | ✅ | `test_role_mismatch_encodes_as_code_2_subcode_11` |
 | `ONLY_TO_CUSTOMER` attribute (type 35), optional+transitive (flags `0xC0`), 4-byte ASN | `src/message/update.rs` | ✅ | `test_only_to_customer_roundtrip`, `test_only_to_customer_encodes_as_optional_transitive` |

@@ -129,6 +129,13 @@ impl DaemonState {
         self.ipv4_capable_peers.remove(&peer_ip);
         self.ipv6_capable_peers.remove(&peer_ip);
         self.unnegotiated_log.forget(peer_ip);
+        #[cfg(test)]
+        let keep = super::mutants::active(super::mutants::Mutant::RibGaugesKeptOnRemoval);
+        #[cfg(not(test))]
+        let keep = false;
+        if !keep {
+            self.rib_gauges.remove(&peer_ip);
+        }
         self.four_byte_peers.remove(&peer_ip);
         self.route_refresh_peers.remove(&peer_ip);
         self.stale_route_times.remove(&peer_ip);
@@ -200,7 +207,24 @@ impl DaemonState {
         let v4 = self.adj_ribs_in.get(&peer_ip).map_or(0, AdjRibIn::len);
         let v6 = self.adj_ribs_in_v6.get(&peer_ip).map_or(0, AdjRibIn::len);
         self.rib_mut().prefixes_received.insert(peer_ip, v4 + v6);
-        crate::metrics::set_adj_rib_in(peer_ip, v4 + v6);
+        match self.rib_gauges(peer_ip) {
+            Some(gauges) => gauges.set_adj_rib_in(v4 + v6),
+            None => crate::metrics::set_adj_rib_in(peer_ip, v4 + v6),
+        }
+    }
+
+    /// `peer_ip`'s Adj-RIB gauges, made now if this is its first count; none
+    /// for an address that is not a configured peer, so the handles kept are
+    /// bounded by the peers (#522).
+    fn rib_gauges(&mut self, peer_ip: IpAddr) -> Option<&crate::metrics::PeerRibGauges> {
+        if !self.adj_ribs_in.contains_key(&peer_ip) {
+            return None;
+        }
+        Some(
+            self.rib_gauges
+                .entry(peer_ip)
+                .or_insert_with(|| crate::metrics::PeerRibGauges::new(peer_ip)),
+        )
     }
 
     /// Syncs the derived `prefixes_advertised` count for `peer_ip` from the
@@ -214,7 +238,10 @@ impl DaemonState {
         let v4 = self.adj_ribs_out.get(&peer_ip).map_or(0, AdjRibOut::len);
         let v6 = self.adj_ribs_out_v6.get(&peer_ip).map_or(0, AdjRibOut::len);
         self.rib_mut().prefixes_advertised.insert(peer_ip, v4 + v6);
-        crate::metrics::set_adj_rib_out(peer_ip, v4 + v6);
+        match self.rib_gauges(peer_ip) {
+            Some(gauges) => gauges.set_adj_rib_out(v4 + v6),
+            None => crate::metrics::set_adj_rib_out(peer_ip, v4 + v6),
+        }
     }
 
     /// Whether a max-prefix CEASE is keeping this peer's session down, either

@@ -135,6 +135,9 @@ pub(crate) enum Mutant {
     /// later changes already pending: it waits behind a batch's backlog, as
     /// before ADR-082.
     SingleChangesNotAhead,
+    /// A removed peer's Adj-RIB gauge handles are kept (#522): a peer added
+    /// again writes through the handles of the peer it replaced.
+    RibGaugesKeptOnRemoval,
 }
 
 thread_local! {

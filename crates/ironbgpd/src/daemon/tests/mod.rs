@@ -33,6 +33,7 @@ mod peering_rules;
 mod propagation;
 mod rfc8538;
 mod rib_consistency_props;
+mod rib_gauge_handles;
 mod route_reflection;
 mod rpki_rov;
 mod run_with;
