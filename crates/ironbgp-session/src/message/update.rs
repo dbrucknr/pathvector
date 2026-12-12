@@ -101,10 +101,6 @@ fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
         // handled using the approach of 'treat-as-withdraw'".
         | ATTR_ORIGINATOR_ID
         | ATTR_CLUSTER_LIST
-        // MP_REACH_NLRI: only reached for a family whose encoding is not
-        // implemented (see `MpAttrError`); an incorrect attribute of any
-        // other family resets the session.
-        //
         // ONLY_TO_CUSTOMER (RFC 9234 §5): "The OTC Attribute is considered
         // malformed if the length value is not 4. An UPDATE message with a
         // malformed OTC Attribute SHALL be handled using the approach of
@@ -113,7 +109,6 @@ fn rfc7606_policy(type_code: u8) -> AttributeErrorPolicy {
         // through to the generic AttributeDiscard arm would let a route
         // with a deliberately malformed OTC pass through untagged instead
         // of being withdrawn.
-        | ATTR_MP_REACH_NLRI
         | ATTR_ONLY_TO_CUSTOMER => AttributeErrorPolicy::TreatAsWithdraw,
         // Everything else (optional): attribute discard
         _ => AttributeErrorPolicy::AttributeDiscard,
@@ -429,14 +424,11 @@ fn incorrect_multiprotocol(wire: &[u8]) -> AttributeErrorPolicy {
 }
 
 fn multiprotocol_error(type_code: u8, wire: &[u8], error: MpAttrError) -> AttributeDecodeError {
-    let policy = match error {
-        MpAttrError::Unparsed(_) => incorrect_multiprotocol(wire),
-        MpAttrError::UnimplementedFamily(_) => rfc7606_policy(type_code),
-    };
+    let MpAttrError::Unparsed(detail) = error;
     AttributeDecodeError {
         type_code,
-        policy,
-        detail: error.detail(),
+        policy: incorrect_multiprotocol(wire),
+        detail,
     }
 }
 
@@ -612,21 +604,20 @@ fn decode_path_attributes(
             continue;
         }
 
-        let decoded = match type_code {
-            ATTR_MP_REACH_NLRI => mp_attr::decode_reach(value)
-                .map(PathAttribute::MpReachNlri)
-                .map_err(|e| multiprotocol_error(type_code, wire, e)),
-            ATTR_MP_UNREACH_NLRI => mp_attr::decode_unreach(value)
-                .map(PathAttribute::MpUnreachNlri)
-                .map_err(|e| multiprotocol_error(type_code, wire, e)),
-            _ => decode_attr_value(flags, type_code, &mut Cursor::new(value), asn_width).map_err(
-                |e| AttributeDecodeError {
-                    type_code,
-                    policy: attribute_policy(type_code, peer_type),
-                    detail: error_detail(&e),
-                },
-            ),
-        };
+        let decoded =
+            match type_code {
+                ATTR_MP_REACH_NLRI => mp_attr::decode_reach(value)
+                    .map_err(|e| multiprotocol_error(type_code, wire, e)),
+                ATTR_MP_UNREACH_NLRI => mp_attr::decode_unreach(value)
+                    .map(PathAttribute::MpUnreachNlri)
+                    .map_err(|e| multiprotocol_error(type_code, wire, e)),
+                _ => decode_attr_value(flags, type_code, &mut Cursor::new(value), asn_width)
+                    .map_err(|e| AttributeDecodeError {
+                        type_code,
+                        policy: attribute_policy(type_code, peer_type),
+                        detail: error_detail(&e),
+                    }),
+            };
         match decoded {
             Ok(attr) => attrs.push(attr),
             Err(e) => errors.push(e),
@@ -1131,11 +1122,14 @@ fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u
 }
 
 /// Whether `attr` is `MP_REACH_NLRI` or `MP_UNREACH_NLRI` (RFC 4760 §3, §4),
-/// the attributes RFC 7606 §5.1 requires to be encoded first.
+/// the attributes RFC 7606 §5.1 requires to be encoded first, whatever their
+/// family: an undecoded one included.
 fn is_mp_nlri_attribute(attr: &PathAttribute) -> bool {
     matches!(
         attr,
-        PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
+        PathAttribute::MpReachNlri(_)
+            | PathAttribute::MpReachNlriUndecoded(_)
+            | PathAttribute::MpUnreachNlri(_)
     )
 }
 
@@ -1283,6 +1277,10 @@ fn encode_attr_value(attr: &PathAttribute, asn_width: AsnWidth) -> (u8, u8, Vec<
                 }
             }
             (FLAGS_ONT, ATTR_MP_UNREACH_NLRI, v.finish())
+        }
+
+        PathAttribute::MpReachNlriUndecoded(mp) => {
+            (FLAGS_ONT, ATTR_MP_REACH_NLRI, mp.value.clone())
         }
 
         PathAttribute::ExtendedCommunities(ecs) => {
@@ -1441,6 +1439,13 @@ pub enum PathAttribute {
     /// `MP_UNREACH_NLRI` (type 15, RFC 4760) — withdrawn prefixes for
     /// non-IPv4-unicast address families.
     MpUnreachNlri(MpUnreachNlri),
+    /// `MP_REACH_NLRI` (type 14) of a family whose next-hop and NLRI
+    /// encodings are not implemented here (anything but AFI 1 / 2 with SAFI
+    /// 1 / 2): its framing was checked, its next hop and NLRI were not read.
+    /// No route of such a family is ever installed or negotiated; the daemon
+    /// discards and counts it like any family the session did not negotiate
+    /// (ADR-057).
+    MpReachNlriUndecoded(MpReachUndecoded),
     /// `EXTENDED_COMMUNITIES` (type 16, RFC 4360) — 8-byte typed community
     /// tags; used heavily in MPLS VPN and EVPN.
     ExtendedCommunities(Vec<ExtendedCommunity>),
@@ -1489,7 +1494,7 @@ impl PathAttribute {
             Self::Communities(_) => ATTR_COMMUNITY,
             Self::OriginatorId(_) => ATTR_ORIGINATOR_ID,
             Self::ClusterList(_) => ATTR_CLUSTER_LIST,
-            Self::MpReachNlri(_) => ATTR_MP_REACH_NLRI,
+            Self::MpReachNlri(_) | Self::MpReachNlriUndecoded(_) => ATTR_MP_REACH_NLRI,
             Self::MpUnreachNlri(_) => ATTR_MP_UNREACH_NLRI,
             Self::ExtendedCommunities(_) => ATTR_EXTENDED_COMMUNITIES,
             Self::As4Path(_) => ATTR_AS4_PATH,
@@ -1507,6 +1512,30 @@ pub struct MpReachNlri {
     pub afi_safi: AfiSafi,
     pub next_hop: NextHop,
     pub prefixes: Vec<Prefix>,
+}
+
+/// An `MP_REACH_NLRI` of a family whose next-hop and NLRI encodings are not
+/// implemented here, kept as received ([`PathAttribute::MpReachNlriUndecoded`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MpReachUndecoded {
+    /// The attribute's AFI and SAFI.
+    pub afi_safi: AfiSafi,
+    /// The attribute's whole value (RFC 4760 §3: AFI, SAFI, next hop,
+    /// Reserved, NLRI), so that encoding it gives back what was received.
+    pub value: Vec<u8>,
+}
+
+impl MpReachUndecoded {
+    /// Whether the attribute carries any NLRI octets after its Reserved
+    /// octet: whether, on the wire, it encodes reachable NLRI (RFC 7606
+    /// §5.2), though this speaker cannot read them.
+    #[must_use]
+    pub fn has_nlri(&self) -> bool {
+        // AFI (2), SAFI (1), next-hop length (1), next hop, Reserved (1).
+        self.value
+            .get(3)
+            .is_some_and(|&nh_len| self.value.len() > 5 + usize::from(nh_len))
+    }
 }
 
 /// Withdrawn prefixes for a specific AFI/SAFI, carried in `MP_UNREACH_NLRI`.

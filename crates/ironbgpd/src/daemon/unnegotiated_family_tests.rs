@@ -410,6 +410,133 @@ fn mixed_on_ipv4_only_session() -> Seen {
     send(&mut fx, vec![msg])
 }
 
+/// Families whose next-hop and NLRI encodings `ironbgp-session` does not
+/// implement, each with a next hop and NLRI well formed for that family
+/// (audit 2026-12-12 F1, issue #525): name, AFI, SAFI, next hop, NLRI.
+/// Name, AFI, SAFI, next hop, NLRI.
+type FamilyCase = (&'static str, u16, u8, Vec<u8>, Vec<u8>);
+
+fn unimplemented_families() -> Vec<FamilyCase> {
+    // RFC 7432 §7.3: EVPN route type 3, RD 0:64496:1, Ethernet Tag 0,
+    // originating router 192.0.2.1.
+    let mut evpn = vec![3, 17, 0, 0, 0xFB, 0xF0, 0, 0, 0, 1];
+    evpn.extend_from_slice(&[0, 0, 0, 0, 32, 192, 0, 2, 1]);
+    // RFC 4364 §4.3.4 / RFC 8277 §2: 112 bits = label, RD, 203.0.113.0/24.
+    let mut vpn = vec![112, 0, 0x01, 0x01, 0, 0, 0xFB, 0xF0, 0, 0, 0, 1];
+    vpn.extend_from_slice(&[203, 0, 113]);
+    let mut rd_nh = vec![0; 8]; // RFC 4364 §4.3.2: RD 0, then the address
+    rd_nh.extend_from_slice(&RESOLVABLE_V4.octets());
+    vec![
+        ("L2VPN EVPN", 25, 70, RESOLVABLE_V4.octets().to_vec(), evpn),
+        ("VPN-IPv4", 1, 128, rd_nh, vpn),
+        // RFC 8277 §2: label then 203.0.113.0/24, 48 bits.
+        (
+            "labelled IPv4",
+            1,
+            4,
+            RESOLVABLE_V4.octets().to_vec(),
+            vec![48, 0, 0x01, 0x01, 203, 0, 113],
+        ),
+    ]
+}
+
+/// RFC 4760 §7 scopes even an incorrect MP attribute's consequences to its
+/// own AFI/SAFI; ADR-057: an MP attribute of a family not negotiated "changes
+/// nothing and is counted; the negotiated part of a mixed UPDATE is applied".
+/// A family this speaker does not implement is never negotiated. So beside
+/// classic IPv4 NLRI on an IPv4 session, the IPv4 route is installed and
+/// propagated, the other family is counted under `other`, and nothing resets.
+/// Before the fix the UPDATE did not even decode clean: it was
+/// treat-as-withdraw, and the IPv4 route was withdrawn.
+#[test]
+fn an_unimplemented_family_beside_classic_ipv4_keeps_the_ipv4_route_and_is_counted() {
+    for (name, afi, safi, nh, nlri) in unimplemented_families() {
+        let mut fx = fixture(&ipv4_only());
+        let msg = update(
+            &[],
+            &[
+                origin(),
+                as_path(),
+                next_hop(),
+                mp_reach(afi, safi, &nh, &nlri),
+            ],
+            &p4(V4_PREFIX),
+        );
+        let seen = send(&mut fx, vec![msg]);
+        assert!(
+            seen.v4_in_adj_rib_in && seen.v4_in_loc_rib && seen.v4_to_fib && seen.v4_to_b,
+            "{name}: {seen:?}"
+        );
+        assert_eq!(seen.notification, None, "{name}");
+        assert_eq!(seen.count("other", "announcement"), 1, "{name}: {seen:?}");
+        assert_eq!(seen.counted.len(), 1, "{name}: {seen:?}");
+    }
+}
+
+/// The usual shape: the MP attribute with ORIGIN and AS_PATH and nothing
+/// else. No path attribute error, so RFC 7606 §5.2 does not apply: no
+/// NOTIFICATION, nothing installed, one discard counted.
+#[test]
+fn an_unimplemented_family_alone_is_discarded_and_counted() {
+    for (name, afi, safi, nh, nlri) in unimplemented_families() {
+        let mut fx = fixture(&ipv4_only());
+        let msg = update(
+            &[],
+            &[origin(), as_path(), mp_reach(afi, safi, &nh, &nlri)],
+            &[],
+        );
+        let seen = send(&mut fx, vec![msg]);
+        assert_eq!(seen.notification, None, "{name}");
+        assert!(
+            !seen.v4_in_loc_rib && !seen.v4_to_b && !seen.v4_to_fib,
+            "{name}: {seen:?}"
+        );
+        assert_eq!(seen.watch_events, 0, "{name}");
+        assert_eq!(seen.count("other", "announcement"), 1, "{name}: {seen:?}");
+    }
+}
+
+/// RFC 7606 §3(d) / §5.2: ORIGIN missing beside such an attribute. Its NLRI
+/// are on the wire, so the UPDATE does "encode reachable NLRI" and §5.2's
+/// reset does not apply: §3(d) is treat-as-withdraw, which has nothing of
+/// this family to withdraw (and §3(j) allows "AFI/SAFI disable" for NLRI
+/// that cannot be parsed). The attribute is still counted.
+#[test]
+fn an_unimplemented_family_with_origin_missing_is_not_a_reset() {
+    for (name, afi, safi, nh, nlri) in unimplemented_families() {
+        let mut fx = fixture(&ipv4_only());
+        let msg = update(&[], &[as_path(), mp_reach(afi, safi, &nh, &nlri)], &[]);
+        let seen = send(&mut fx, vec![msg]);
+        assert_eq!(seen.notification, None, "{name}");
+        assert_eq!(seen.count("other", "announcement"), 1, "{name}: {seen:?}");
+    }
+}
+
+/// `MP_UNREACH_NLRI` of such a family, beside a classic announcement: the
+/// IPv4 route is applied, the withdrawal is counted, nothing resets. (The
+/// NLRI of VPN-IPv4 is 112 bits, which on `main` was read as an IPv4 prefix
+/// and judged malformed.)
+#[test]
+fn an_unimplemented_family_withdrawal_is_discarded_and_counted() {
+    for (name, afi, safi, _, nlri) in unimplemented_families() {
+        let mut fx = fixture(&ipv4_only());
+        let msg = update(
+            &[],
+            &[
+                mp_unreach(afi, safi, &nlri),
+                origin(),
+                as_path(),
+                next_hop(),
+            ],
+            &p4(V4_PREFIX),
+        );
+        let seen = send(&mut fx, vec![msg]);
+        assert!(seen.v4_in_loc_rib && seen.v4_to_b, "{name}: {seen:?}");
+        assert_eq!(seen.notification, None, "{name}");
+        assert_eq!(seen.count("other", "withdrawal"), 1, "{name}: {seen:?}");
+    }
+}
+
 // ── Case (b): classic IPv4 fields without IPv4 unicast ───────────────────
 
 /// An IPv6-only session's classic IPv4 announcement reaches no Adj-RIB-In,
@@ -936,5 +1063,32 @@ fn negative_controls_fail_their_checks() {
         let seen = mp_ipv6_on_ipv4_only_session();
         assert!(!seen.v6_in_loc_rib);
         assert_eq!(seen.count("ipv6_unicast", "announcement"), 0);
+        // The count of an unimplemented family (#525) rests on the same line.
+        let (_, afi, safi, nh, nlri) = unimplemented_families().remove(0);
+        let mut fx = fixture(&ipv4_only());
+        let msg = update(
+            &[],
+            &[origin(), as_path(), mp_reach(afi, safi, &nh, &nlri)],
+            &[],
+        );
+        assert_eq!(send(&mut fx, vec![msg]).count("other", "announcement"), 0);
+    }
+    {
+        // A whole mixed UPDATE dropped takes the IPv4 route beside an
+        // unimplemented family with it.
+        let _m = activate(Mutant::MixedUpdateDropped);
+        let (_, afi, safi, nh, nlri) = unimplemented_families().remove(0);
+        let mut fx = fixture(&ipv4_only());
+        let msg = update(
+            &[],
+            &[
+                origin(),
+                as_path(),
+                next_hop(),
+                mp_reach(afi, safi, &nh, &nlri),
+            ],
+            &p4(V4_PREFIX),
+        );
+        assert!(!send(&mut fx, vec![msg]).v4_in_loc_rib);
     }
 }

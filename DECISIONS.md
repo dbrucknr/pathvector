@@ -2515,6 +2515,24 @@ Rejected:
 - **Counting prefixes.** A family whose NLRI encoding is not decoded reports none, so the
   counter counts parts; the log carries prefix counts where they are known.
 
+5. **A family whose encoding is not implemented is the same case** (amended 2026-12-12,
+   issue #525). `ironbgp-session` reads the next hop and NLRI of AFI 1 and 2 with SAFI 1
+   and 2 only. Until this amendment, a well-formed `MP_REACH_NLRI` of any other family
+   (EVPN 25/70, VPN-IPv4 1/128, labelled unicast 1/4) failed to decode and was given
+   treat-as-withdraw: the IPv4 routes beside it were withdrawn, and the usual MP-only
+   shape reset the session through RFC 7606 §5.2. RFC 7606 §5.3 ("inconsistent with the
+   given AFI/SAFI") and §7.11 ("inconsistent with that which was expected") judge the
+   next hop and NLRI by the family's own encoding, which a speaker that does not
+   implement the family does not have, so such an attribute is not a path attribute
+   error. Its framing (§5.3 lengths, a next hop inside the attribute, the Reserved octet)
+   and its flags are still judged, and still reset the session when wrong. Otherwise the
+   decoder keeps it as `PathAttribute::MpReachNlriUndecoded` (value as received), or as an
+   `MP_UNREACH_NLRI` of its family with no prefixes, and the gate above discards it as a
+   family not negotiated (this speaker's OPEN never lists it), under `family="other"`,
+   with the same rate-limited log. Its NLRI count as reachable NLRI on the wire for §5.2:
+   with a treat-as-withdraw error elsewhere, RFC 7606 §3(j) allows "AFI/SAFI disable" in
+   place of a reset for NLRI that cannot be parsed, and this family is never accepted.
+
 ### Consequences
 
 - ADR-055's "Inbound is unchanged" no longer holds: both directions now follow the

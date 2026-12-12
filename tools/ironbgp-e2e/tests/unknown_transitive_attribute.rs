@@ -52,3 +52,43 @@ async fn unknown_transitive_attribute_relayed_with_partial_bit_set() {
          unrecognized non-transitive attribute at all",
     );
 }
+
+/// Issue #525 (RFC 4760 §7, ADR-057): an L2VPN EVPN `MP_REACH_NLRI`, a
+/// family ironbgpd does not implement, sent by a real peer on a real
+/// session. Beside classic NLRI, the IPv4 route is installed and passed on;
+/// alone with ORIGIN and AS_PATH, nothing happens. No NOTIFICATION, and a
+/// later UPDATE on the same session reaches the observer: the EVPN-only
+/// UPDATE did not reset the session (before the fix, RFC 7606 §5.2 did, and
+/// the first UPDATE's IPv4 route was withdrawn).
+#[tokio::test]
+async fn unimplemented_family_is_discarded_and_the_session_stays_up() {
+    let h = UnknownTransitiveAttrHarness::with_roles(
+        "unimplemented-family-source",
+        "unimplemented-family-observer",
+    )
+    .await;
+    wait_for_docker_log(
+        &h.observer_id,
+        "SCENARIO_OUTCOME: unimplemented_family mixed_prefix=true later_prefix=true",
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("the observer must receive both IPv4 routes");
+    // The later route is the barrier: it was sent after the EVPN-only
+    // UPDATE, on the same connection, so by now that UPDATE was handled.
+    let source = ironbgp_e2e::container_logs_plain(&h.source_id);
+    assert!(
+        source.contains("sent the EVPN UPDATEs"),
+        "the source must have sent its UPDATEs:\n{source}"
+    );
+    assert!(
+        !source.contains("SOURCE_NOTIFICATION") && !source.contains("SOURCE_CLOSED"),
+        "the session must stay up, with no NOTIFICATION:\n{source}"
+    );
+    // Health checks also connect, so count sessions, not connections.
+    assert_eq!(
+        source.matches("session established").count(),
+        1,
+        "one session, never re-established:\n{source}"
+    );
+}

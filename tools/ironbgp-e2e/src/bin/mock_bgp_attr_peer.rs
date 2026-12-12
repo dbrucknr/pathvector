@@ -26,6 +26,18 @@
 //!   whether its value round-tripped unchanged; and for
 //!   [`UNKNOWN_NONTRANSITIVE_TYPE`]: whether it is (wrongly) present at all.
 //!
+//! Two more roles exercise a family ironbgpd does not implement (issue #525,
+//! RFC 4760 §7, ADR-057):
+//!
+//! - `unimplemented-family-source` — sends, in order: an L2VPN EVPN (AFI 25,
+//!   SAFI 70) `MP_REACH_NLRI` beside classic NLRI for [`MIXED_PREFIX`]; the
+//!   same attribute alone with ORIGIN and AS_PATH (the usual shape); classic
+//!   NLRI for [`LATER_PREFIX`]. Prints `SOURCE_NOTIFICATION:` for any
+//!   NOTIFICATION it receives.
+//! - `unimplemented-family-observer` — waits until ironbgpd has advertised
+//!   both prefixes and prints `SCENARIO_OUTCOME: unimplemented_family
+//!   mixed_prefix=… later_prefix=…`.
+//!
 //! `source`'s UPDATE is hand-rolled raw bytes, not built through
 //! `ironbgp_session`'s typed `BgpMessage`/`PathAttribute` encoder —
 //! that encoder unconditionally ORs the Partial bit into any
@@ -88,6 +100,8 @@ async fn handle_connection(stream: TcpStream, role: String) {
     match role.as_str() {
         "source" => source(stream).await,
         "observer" => observer(stream).await,
+        "unimplemented-family-source" => unimplemented_family_source(stream).await,
+        "unimplemented-family-observer" => unimplemented_family_observer(stream).await,
         other => panic!("unknown role: {other}"),
     }
 }
@@ -122,6 +136,29 @@ async fn do_handshake(stream: TcpStream) -> Framed<TcpStream, BgpCodec> {
     }
     println!("session established");
     framed
+}
+
+/// The next message from ironbgpd, sending a KEEPALIVE every 3 s (a third of
+/// the hold time this mock advertises, RFC 4271 §4.4) while it waits, so a
+/// slow route never lets ironbgpd's hold timer expire this session. A
+/// KEEPALIVE that cannot be sent ends the wait as a closed connection.
+async fn next_keeping_alive(
+    framed: &mut Framed<TcpStream, BgpCodec>,
+) -> Option<Result<BgpMessage, <BgpCodec as tokio_util::codec::Decoder>::Error>> {
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(3),
+        Duration::from_secs(3),
+    );
+    loop {
+        tokio::select! {
+            message = framed.next() => return message,
+            _ = tick.tick() => {
+                if framed.send(BgpMessage::Keepalive).await.is_err() {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 async fn hold_forever(mut framed: Framed<TcpStream, BgpCodec>) {
@@ -242,7 +279,7 @@ async fn observer(stream: TcpStream) {
     let mut framed = do_handshake(stream).await;
 
     loop {
-        match framed.next().await {
+        match next_keeping_alive(&mut framed).await {
             Some(Ok(BgpMessage::Update(update))) => {
                 if !update
                     .announced
@@ -290,4 +327,110 @@ async fn observer(stream: TcpStream) {
             other => panic!("connection closed unexpectedly while waiting for UPDATE: {other:?}"),
         }
     }
+}
+
+// ── A family ironbgpd does not implement (issue #525) ──────────────────────
+
+/// Announced beside the EVPN attribute: must reach the observer.
+const MIXED_PREFIX: &str = "10.161.0.0/24";
+/// Announced after the EVPN-only UPDATE: reaches the observer only if that
+/// UPDATE did not reset the session.
+const LATER_PREFIX: &str = "10.162.0.0/24";
+
+/// L2VPN EVPN `MP_REACH_NLRI` (RFC 4760 §3, RFC 7432 §7.3): AFI 25, SAFI 70,
+/// a 4-octet next hop, Reserved, one route type 3 (RD 0:64496:1, Ethernet
+/// Tag 0, originating router 192.0.2.1). Optional, non-transitive.
+fn evpn_mp_reach() -> Vec<u8> {
+    let mut value = vec![0, 25, 70, 4];
+    value.extend_from_slice(&MOCK_BGP_ID.octets());
+    value.push(0);
+    value.extend_from_slice(&[3, 17, 0, 0, 0xFB, 0xF0, 0, 0, 0, 1]);
+    value.extend_from_slice(&[0, 0, 0, 0, 32, 192, 0, 2, 1]);
+    let mut attr = vec![0x80, 14, u8::try_from(value.len()).unwrap()];
+    attr.extend_from_slice(&value);
+    attr
+}
+
+/// An UPDATE with ORIGIN, AS_PATH, `extra` attributes and, if `prefix` is
+/// given, NEXT_HOP and that /24 as classic NLRI.
+fn update_frame(extra: &[u8], prefix: Option<&str>) -> Vec<u8> {
+    let mut attrs = extra.to_vec();
+    attrs.extend_from_slice(&[0x40, 1, 1, 0]); // ORIGIN = IGP
+    attrs.extend_from_slice(&[0x40, 2, 6, 2, 1]);
+    attrs.extend_from_slice(&u32::from(MOCK_AS).to_be_bytes());
+    let mut nlri = Vec::new();
+    if let Some(prefix) = prefix {
+        attrs.extend_from_slice(&[0x40, 3, 4]);
+        attrs.extend_from_slice(&MOCK_BGP_ID.octets());
+        let addr: Ipv4Addr = prefix.split('/').next().unwrap().parse().unwrap();
+        nlri.push(24);
+        nlri.extend_from_slice(&addr.octets()[..3]);
+    }
+    let mut body = vec![0u8, 0];
+    body.extend_from_slice(&u16::try_from(attrs.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(&attrs);
+    body.extend_from_slice(&nlri);
+    let mut frame = MARKER_VALID.to_vec();
+    let total_len = HEADER_LEN + u16::try_from(body.len()).unwrap();
+    frame.extend_from_slice(&total_len.to_be_bytes());
+    frame.push(MSG_TYPE_UPDATE);
+    frame.extend_from_slice(&body);
+    frame
+}
+
+async fn unimplemented_family_source(stream: TcpStream) {
+    let mut framed = do_handshake(stream).await;
+    let updates = [
+        update_frame(&evpn_mp_reach(), Some(MIXED_PREFIX)),
+        update_frame(&evpn_mp_reach(), None),
+        update_frame(&[], Some(LATER_PREFIX)),
+    ];
+    for frame in &updates {
+        if framed.get_mut().write_all(frame).await.is_err() {
+            println!("SOURCE_CLOSED: while sending");
+            return;
+        }
+    }
+    println!("sent the EVPN UPDATEs, then {LATER_PREFIX}");
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(3)) => {
+                if framed.send(BgpMessage::Keepalive).await.is_err() {
+                    println!("SOURCE_CLOSED: keepalive failed");
+                    return;
+                }
+            }
+            message = framed.next() => match message {
+                Some(Ok(BgpMessage::Notification(n))) => {
+                    println!("SOURCE_NOTIFICATION: {n:?}");
+                }
+                Some(Ok(_)) => {}
+                other => {
+                    println!("SOURCE_CLOSED: {other:?}");
+                    return;
+                }
+            },
+        }
+    }
+}
+
+async fn unimplemented_family_observer(stream: TcpStream) {
+    let mut framed = do_handshake(stream).await;
+    let mut mixed = false;
+    let mut later = false;
+    while !(mixed && later) {
+        match next_keeping_alive(&mut framed).await {
+            Some(Ok(BgpMessage::Update(update))) => {
+                for nlri in &update.announced {
+                    let text = nlri.to_string();
+                    mixed |= text == MIXED_PREFIX;
+                    later |= text == LATER_PREFIX;
+                }
+            }
+            Some(Ok(_)) => {}
+            other => panic!("connection closed while waiting for UPDATEs: {other:?}"),
+        }
+    }
+    println!("SCENARIO_OUTCOME: unimplemented_family mixed_prefix={mixed} later_prefix={later}");
+    hold_forever(framed).await;
 }

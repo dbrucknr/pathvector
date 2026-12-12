@@ -46,8 +46,8 @@ pub use route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
 pub use shutdown::ShutdownCommunication;
 pub use size::{EncodeError, MessageSizeLimit};
 pub use update::{
-    AttributeDecodeError, AttributeErrorPolicy, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix,
-    UpdateMessage, encode_attributes, nlri_encoded_len, nlri_v6_encoded_len,
+    AttributeDecodeError, AttributeErrorPolicy, MpReachNlri, MpReachUndecoded, MpUnreachNlri,
+    PathAttribute, Prefix, UpdateMessage, encode_attributes, nlri_encoded_len, nlri_v6_encoded_len,
 };
 
 use header::{MessageType as MsgType, decode_header, encode_header};
