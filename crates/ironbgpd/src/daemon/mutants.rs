@@ -145,6 +145,9 @@ pub(crate) enum Mutant {
     /// change between two holds can then be written in another order than
     /// it is applied.
     BatchWrittenWhole,
+    /// A removed peer's Adj-RIB gauge handles are kept (#522): a peer added
+    /// again writes through the handles of the peer it replaced.
+    RibGaugesKeptOnRemoval,
 }
 
 thread_local! {

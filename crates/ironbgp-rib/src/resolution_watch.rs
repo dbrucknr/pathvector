@@ -70,6 +70,9 @@ pub(crate) struct ResolutionWatch<A: IpAddress> {
     queued: AHashMap<NextHop, Option<CanonicalNlri<A>>>,
     /// Prefixes owed a re-run: last round's `dirty`.
     owed: BTreeSet<CanonicalNlri<A>>,
+    /// How many times [`link`](Self::link) has been called.
+    #[cfg(test)]
+    links: usize,
 }
 
 impl<A: IpAddress> ResolutionWatch<A> {
@@ -81,6 +84,8 @@ impl<A: IpAddress> ResolutionWatch<A> {
             dirty: BTreeSet::new(),
             queued: AHashMap::new(),
             owed: BTreeSet::new(),
+            #[cfg(test)]
+            links: 0,
         }
     }
 
@@ -93,6 +98,10 @@ impl<A: IpAddress> ResolutionWatch<A> {
         next_hop: NextHop,
         oracle: &dyn NextHopOracle,
     ) {
+        #[cfg(test)]
+        {
+            self.links += 1;
+        }
         if let Some(keys) = self.dependents.get_mut(&next_hop) {
             keys.insert(key);
             return;
@@ -238,6 +247,24 @@ impl<A: IpAddress> ResolutionWatch<A> {
     /// Whether a re-run is owed.
     pub(crate) fn owes(&self) -> bool {
         !self.owed.is_empty() || !self.queued.is_empty()
+    }
+
+    /// Every next hop with the prefixes linked to it, keyed by the next
+    /// hop's text so the map orders.
+    #[cfg(test)]
+    pub(crate) fn watched(
+        &self,
+    ) -> std::collections::BTreeMap<String, BTreeSet<ironbgp_types::Nlri<A>>> {
+        self.dependents
+            .iter()
+            .map(|(nh, keys)| (nh.to_string(), keys.iter().map(|k| k.nlri()).collect()))
+            .collect()
+    }
+
+    /// How many times [`link`](Self::link) has been called.
+    #[cfg(test)]
+    pub(crate) fn links(&self) -> usize {
+        self.links
     }
 
     /// How many prefixes depend on `next_hop`.

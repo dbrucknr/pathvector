@@ -100,6 +100,9 @@ pub(crate) struct DaemonState {
     /// negotiated (ADR-057). Forgotten per peer at each `on_established`, so
     /// each session logs its first discard of a family.
     pub(crate) unnegotiated_log: super::family_gate::DiscardLog,
+    /// Each configured peer's Adj-RIB gauges, made at its first count and
+    /// dropped when it is removed (`sync_received`, #522).
+    pub(crate) rib_gauges: HashMap<IpAddr, crate::metrics::PeerRibGauges>,
     /// Peers that negotiated RFC 6793 `FourByteAsn` capability.
     ///
     /// AS_PATH is sent unchanged to these peers. For absent peers, AS_PATH is
@@ -521,6 +524,7 @@ impl DaemonState {
             ipv4_capable_peers: HashSet::new(),
             ipv6_capable_peers: HashSet::new(),
             unnegotiated_log: super::family_gate::DiscardLog::default(),
+            rib_gauges: HashMap::new(),
             four_byte_peers: HashSet::new(),
             route_refresh_peers: HashSet::new(),
             mrai: MraiTracker::new(),
